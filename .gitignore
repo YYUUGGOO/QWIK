@@ -1,0 +1,105 @@
+# Python build artifacts and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# Virtual environments and local configuration
+.venv/
+venv/
+env/
+ENV/
+.env
+.env.*
+!.env.example
+.python-version
+
+# Editors and operating-system files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# QWIK project databases and local application state
+*.kwic
+*.kwicdb
+*.sqlite
+*.sqlite3
+*.db
+*.db-*
+*.sqlite-*
+
+# Source documents, corpora, reports, and generated exports
+*.pdf
+corpora/
+corpus/
+data/
+reports/
+report/
+output/
+outputs/
+annotated_pdfs/
+generated/
+*.bib
+*.bibtex
+*.txt
+*.jsonl
+*.json
+*.csv
+*.tsv
+*.parquet
+*.pkl
+*.pickle
+*.joblib
+*.graphml
+
+# Keep small committed test fixtures available when they are intentionally added.
+!tests/fixtures/
+!tests/fixtures/**
+!tests/fixtures/**/*.pdf
+!tests/fixtures/**/*.bib
+!tests/fixtures/**/*.bibtex
+!tests/fixtures/**/*.txt
+!tests/fixtures/**/*.json
+!tests/fixtures/**/*.csv
+!tests/fixtures/**/*.tsv
+!tests/fixtures/**/*.jsonl
+
+# Local model, embedding, and package-manager caches
+.cache/
+.huggingface/
+.torch/
+transformers_cache/
+models/
+model_cache/
+*.safetensors
+*.onnx
+*.bin
+*.pt
+*.pth
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+.tmp/
+tmp/
+
+# Original research and other local-only material
+original research/

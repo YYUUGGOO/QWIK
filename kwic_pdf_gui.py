@@ -1,0 +1,6472 @@
+#!/usr/bin/env python3
+"""Simple PDF KWIC browser GUI."""
+
+import csv
+import base64
+import html
+import json
+import math
+import os
+import queue
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import tkinter as tk
+import unicodedata
+import urllib.error
+import urllib.request
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
+from dataclasses import dataclass
+from itertools import combinations
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+import fitz  # PyMuPDF
+
+try:
+    import networkx as nx
+except ImportError:
+    nx = None
+
+try:
+    from fugashi import GenericTagger, Tagger
+except ImportError:
+    GenericTagger = None
+    Tagger = None
+
+try:
+    import ipadic
+except ImportError:
+    ipadic = None
+
+try:
+    from sudachipy import SplitMode, dictionary
+except ImportError:
+    SplitMode = None
+    dictionary = None
+
+try:
+    import esupar
+except ImportError:
+    esupar = None
+
+MECAB_TAGGER = None
+SUDACHI_TOKENIZER = None
+ESUPAR_PIPELINE = None
+TOKENIZER_ENGINE = "fugashi"
+MIN_TOKEN_LEN = 2
+STOPWORDS = {
+    "する",
+    "ある",
+    "いる",
+    "こと",
+    "これ",
+    "それ",
+    "ため",
+    "よう",
+    "もの",
+    "the",
+    "and",
+    "for",
+    "with",
+    "that",
+    "this",
+}
+
+POS_CATEGORIES = [
+    "Noun",
+    "Proper noun",
+    "Verb",
+    "Adjective",
+    "Adverb",
+    "Adnominal",
+    "Conjunction",
+    "Interjection",
+    "Prefix",
+    "Suffix",
+    "Particle",
+    "Auxiliary",
+    "Other",
+]
+
+DEFAULT_COOCCURRENCE_POS = ["Noun", "Proper noun", "Verb", "Adjective", "Adverb"]
+DEFAULT_TERM_FREQUENCY_POS = list(DEFAULT_COOCCURRENCE_POS)
+SENTENCE_PATTERN = re.compile(r"[^。．.!?！？\n]+[。．.!?！？]?")
+ANALYSIS_UNIT_TYPES = ["Sentence", "Paragraph", "H1", "H2", "H3", "H4", "H5", "Page", "Document"]
+DEFAULT_TXT_PARSE_SETTINGS = {
+    "date_tag": "H1",
+    "title_tag": "H2",
+    "body_tags": ["H2", "H3", "H4", "H5"],
+}
+
+
+@dataclass
+class PageText:
+    path: Path
+    pdf: str
+    page: int
+    text: str
+    reference_start: int | None = None
+    tokens: list[str] | None = None
+    title: str = ""
+    author: str = ""
+    token_pos: list[tuple[str, str]] | None = None
+    source_type: str = "pdf"
+
+
+@dataclass
+class TextUnit:
+    unit_id: str
+    source_path: Path
+    source_name: str
+    source_type: str
+    document_id: str
+    document_title: str
+    document_author: str
+    unit_type: str
+    unit_index: int
+    page: int | None
+    char_start: int
+    char_end: int
+    h1: str = ""
+    h2: str = ""
+    h3: str = ""
+    h4: str = ""
+    h5: str = ""
+    document_date: str = ""
+    text: str = ""
+    reference_start: int | None = None
+    tokens: list[str] | None = None
+    token_pos: list[tuple[str, str]] | None = None
+
+    @property
+    def path(self):
+        return self.source_path
+
+    @property
+    def pdf(self):
+        return self.document_title or self.source_name
+
+    @pdf.setter
+    def pdf(self, value):
+        self.document_title = value
+
+    @property
+    def title(self):
+        return self.document_title
+
+    @title.setter
+    def title(self, value):
+        self.document_title = value
+
+    @property
+    def author(self):
+        return self.document_author
+
+    @author.setter
+    def author(self, value):
+        self.document_author = value
+
+
+@dataclass
+class BibEntry:
+    key: str
+    title: str
+    author: str = ""
+    year: str = ""
+    source: str = ""
+    fields: dict | None = None
+
+
+@dataclass
+class CooccurrenceEdge:
+    left: str
+    right: str
+    score: float
+    count: int
+    metric: str
+
+
+@dataclass
+class CompoundCandidate:
+    joined: str
+    parts: tuple[str, ...]
+    count: int
+    score: float
+    left_count: int
+    right_count: int
+
+
+@dataclass
+class VocabularyEntry:
+    lemma: str
+    surfaces: list[str]
+    pos_kh: str
+    pos_raw: list[str]
+    tf: int
+    df: int
+    conj_types: list[str]
+    conj_forms: list[str]
+
+
+REFERENCE_HEADINGS = {
+    "references",
+    "bibliography",
+    "works cited",
+    "参考文献",
+    "引用文献",
+    "参照文献",
+    "文献",
+}
+
+
+def normalize_text(text):
+    text = unicodedata.normalize("NFKC", text)
+    text = text.replace("\u00ad", "")
+    text = re.sub(r"[ \t\r\f\v\u3000]+", " ", text)
+    text = re.sub(r"\n+", " ", text)
+    return text.strip()
+
+
+def compact_text(text):
+    return "".join(char for char in normalize_text(text).casefold() if not char.isspace())
+
+
+def find_reference_start(raw_text, normalized_text):
+    for raw_line in raw_text.splitlines():
+        line = normalize_text(raw_line).strip(" .:：-—")
+        if not line:
+            continue
+        if line.casefold() in REFERENCE_HEADINGS:
+            offset = normalized_text.casefold().find(line.casefold())
+            return offset if offset >= 0 else None
+    return None
+
+
+def is_ascii(text):
+    return all(ord(char) < 128 for char in text)
+
+
+def get_mecab_tagger():
+    global MECAB_TAGGER
+    if MECAB_TAGGER is False:
+        return None
+    if Tagger is None and GenericTagger is None:
+        return None
+    if MECAB_TAGGER is None:
+        try:
+            if ipadic is not None and GenericTagger is not None:
+                MECAB_TAGGER = GenericTagger(ipadic.MECAB_ARGS)
+            else:
+                MECAB_TAGGER = Tagger()
+        except Exception:
+            MECAB_TAGGER = False
+            return None
+    return MECAB_TAGGER
+
+
+def get_sudachi_tokenizer():
+    global SUDACHI_TOKENIZER
+    if SUDACHI_TOKENIZER is False:
+        return None
+    if dictionary is None:
+        return None
+    if SUDACHI_TOKENIZER is None:
+        try:
+            SUDACHI_TOKENIZER = dictionary.Dictionary().create()
+        except Exception:
+            SUDACHI_TOKENIZER = False
+            return None
+    return SUDACHI_TOKENIZER
+
+
+def get_esupar_pipeline():
+    global ESUPAR_PIPELINE
+    if ESUPAR_PIPELINE is False:
+        return None
+    if esupar is None:
+        return None
+    if ESUPAR_PIPELINE is None:
+        try:
+            ESUPAR_PIPELINE = esupar.load("ja")
+        except Exception:
+            ESUPAR_PIPELINE = False
+            return None
+    return ESUPAR_PIPELINE
+
+
+def set_tokenizer_engine(engine):
+    global TOKENIZER_ENGINE
+    TOKENIZER_ENGINE = engine
+
+
+def morphological_engine_name():
+    if TOKENIZER_ENGINE == "esupar":
+        if get_esupar_pipeline() is not None:
+            return "esupar"
+        return None
+    if get_mecab_tagger() is not None:
+        return "MeCab/fugashi"
+    return None
+
+
+def token_surface(token):
+    feature = getattr(token, "feature", None)
+    lemma = getattr(feature, "lemma", None) if feature is not None else None
+    if lemma and lemma != "*":
+        return normalize_text(lemma)
+    return normalize_text(token.surface)
+
+
+def token_pos(token):
+    feature = getattr(token, "feature", None)
+    pos = getattr(feature, "pos1", None) if feature is not None else None
+    if pos:
+        return normalize_pos(pos, getattr(feature, "pos2", ""))
+    if isinstance(feature, (tuple, list)) and feature:
+        pos2 = feature[1] if len(feature) > 1 else ""
+        return normalize_pos(feature[0], pos2)
+    return "Other"
+
+
+def sudachi_surface(token):
+    normalized = token.normalized_form()
+    if normalized and normalized != "*":
+        return normalize_text(normalized)
+    dictionary_form = token.dictionary_form()
+    if dictionary_form and dictionary_form != "*":
+        return normalize_text(dictionary_form)
+    return normalize_text(token.surface())
+
+
+def sudachi_pos(token):
+    try:
+        parts = token.part_of_speech()
+    except Exception:
+        return "Other"
+    pos1 = parts[0] if parts else ""
+    pos2 = parts[1] if len(parts) > 1 else ""
+    return normalize_pos(pos1, pos2)
+
+
+def normalize_pos(pos1, pos2=""):
+    pos1 = str(pos1)
+    pos2 = str(pos2)
+    if pos1 in {"PROPN"}:
+        return "Proper noun"
+    if pos1 in {"名詞", "NOUN"}:
+        if pos2 in {"固有名詞", "Proper noun", "PROPN"}:
+            return "Proper noun"
+        return "Noun"
+    if pos1 in {"動詞", "VERB"}:
+        return "Verb"
+    if pos1 in {"形容詞", "ADJ", "形状詞"}:
+        return "Adjective"
+    if pos1 in {"副詞", "ADV"}:
+        return "Adverb"
+    if pos1 in {"連体詞"}:
+        return "Adnominal"
+    if pos1 in {"接続詞", "CCONJ", "SCONJ"}:
+        return "Conjunction"
+    if pos1 in {"感動詞", "INTJ"}:
+        return "Interjection"
+    if pos1 in {"接頭辞"}:
+        return "Prefix"
+    if pos1 in {"接尾辞"}:
+        return "Suffix"
+    if pos1 in {"助詞", "ADP", "PART"}:
+        return "Particle"
+    if pos1 in {"助動詞", "AUX"}:
+        return "Auxiliary"
+    return "Other"
+
+
+def tokenize_text(text):
+    return [surface for surface, _pos in tokenize_text_with_pos(text)]
+
+
+def tokenize_text_records(text):
+    text = normalize_text(text)
+    if TOKENIZER_ENGINE == "esupar":
+        pipeline = get_esupar_pipeline()
+        if pipeline is None:
+            raise RuntimeError("esupar tokenizer unavailable. Install esupar and its model dependencies first.")
+        records = []
+        for line in str(pipeline(text)).splitlines():
+            if not line or line.startswith("#"):
+                continue
+            columns = line.split("\t")
+            if len(columns) < 4 or "-" in columns[0] or "." in columns[0]:
+                continue
+            surface = normalize_text(columns[1])
+            if not keep_token(surface):
+                continue
+            lemma = normalize_text(columns[2]) if len(columns) > 2 and columns[2] != "_" else surface
+            normalized = lemma.casefold() if is_ascii(lemma) else lemma
+            pos_raw = columns[3]
+            records.append(
+                {
+                    "surface": surface,
+                    "lemma": lemma,
+                    "normalized": normalized,
+                    "pos_raw": pos_raw,
+                    "pos_kh": normalize_pos(pos_raw),
+                    "conj_type": "",
+                    "conj_form": "",
+                }
+            )
+        return records
+
+    tagger = get_mecab_tagger()
+    if tagger is None:
+        raise RuntimeError(
+            "No selected tokenizer available. Install/configure fugashi+ipadic or esupar; regex fallback is disabled."
+        )
+
+    records = []
+    for token in tagger(text):
+        surface = normalize_text(getattr(token, "surface", ""))
+        lemma = token_surface(token)
+        if not keep_token(lemma):
+            continue
+        feature = getattr(token, "feature", None)
+        pos_raw = ""
+        conj_type = ""
+        conj_form = ""
+        if feature is not None:
+            if isinstance(feature, (tuple, list)):
+                pos_raw = ",".join(str(part) for part in feature[:4] if part and part != "*")
+                conj_type = str(feature[4]) if len(feature) > 4 and feature[4] != "*" else ""
+                conj_form = str(feature[5]) if len(feature) > 5 and feature[5] != "*" else ""
+            else:
+                pos_raw = ",".join(
+                    str(part)
+                    for part in (
+                        getattr(feature, "pos1", ""),
+                        getattr(feature, "pos2", ""),
+                        getattr(feature, "pos3", ""),
+                        getattr(feature, "pos4", ""),
+                    )
+                    if part and part != "*"
+                )
+                conj_type = getattr(feature, "cType", "") or ""
+                conj_form = getattr(feature, "cForm", "") or ""
+        normalized = lemma.casefold() if is_ascii(lemma) else lemma
+        records.append(
+            {
+                "surface": surface or lemma,
+                "lemma": lemma,
+                "normalized": normalized,
+                "pos_raw": pos_raw,
+                "pos_kh": token_pos(token),
+                "conj_type": conj_type,
+                "conj_form": conj_form,
+            }
+        )
+    return records
+
+
+def tokenize_text_with_pos(text):
+    return [(record["normalized"], record["pos_kh"]) for record in tokenize_text_records(text)]
+
+
+def unit_token_records(unit):
+    records = getattr(unit, "_token_records", None)
+    if records is None:
+        records = tokenize_text_records(unit.text)
+        unit._token_records = records
+        unit.token_pos = [(record["normalized"], record["pos_kh"]) for record in records]
+        unit.tokens = [record["normalized"] for record in records]
+    return records
+
+
+def record_value(record, target):
+    if target == "surface":
+        return record["surface"]
+    if target == "lemma":
+        return record["lemma"]
+    if target == "pos":
+        return record["pos_kh"]
+    if target == "raw_pos":
+        return record["pos_raw"]
+    if target == "conj_type":
+        return record["conj_type"]
+    if target == "conj_form":
+        return record["conj_form"]
+    return record["normalized"]
+
+
+def match_query(value, query, mode, ascii_flags=True):
+    value = normalize_text(value or "")
+    query = normalize_text(query or "")
+    flags = re.IGNORECASE if ascii_flags and is_ascii(query) else 0
+    if mode == "Regex":
+        return re.search(query, value, flags) is not None
+    comparable = value.casefold() if flags else value
+    needle = query.casefold() if flags else query
+    if mode in {"Complete match", "literal"}:
+        return comparable == needle
+    if mode in {"Forward match", "forward"}:
+        return comparable.startswith(needle)
+    if mode in {"Backward match", "backward"}:
+        return comparable.endswith(needle)
+    return needle in comparable
+
+
+def parse_wordlist(text):
+    words = []
+    regexes = []
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        for word in (word.strip() for word in line.split(",") if word.strip()):
+            if len(word) >= 2 and word.startswith("/") and word.endswith("/"):
+                regexes.append(word[1:-1])
+            elif word.startswith("regex:"):
+                regexes.append(word[6:].strip())
+            else:
+                words.append(word)
+    return {"words": list(dict.fromkeys(words)), "regexes": list(dict.fromkeys(regexes))}
+
+
+def normalize_wordlist(value):
+    if isinstance(value, dict):
+        return {
+            "words": list(dict.fromkeys(value.get("words", []))),
+            "regexes": list(dict.fromkeys(value.get("regexes", []))),
+        }
+    return {"words": list(dict.fromkeys(value or [])), "regexes": []}
+
+
+def wordlist_words(value):
+    return normalize_wordlist(value)["words"]
+
+
+def compile_wordlist_regexes(value):
+    compiled = []
+    for pattern in normalize_wordlist(value)["regexes"]:
+        try:
+            compiled.append(re.compile(pattern))
+        except re.error:
+            continue
+    return compiled
+
+
+def parse_join_rules(text):
+    rules = []
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if "=" in line:
+            joined, parts_text = line.split("=", 1)
+        elif ":" in line:
+            joined, parts_text = line.split(":", 1)
+        else:
+            parts = [part.strip() for part in re.split(r"[,\s]+", line) if part.strip()]
+            if len(parts) < 2:
+                continue
+            joined = "".join(parts)
+            rules.append((tuple(parts), joined))
+            continue
+        parts = [part.strip() for part in re.split(r"[,\s]+", parts_text) if part.strip()]
+        joined = joined.strip()
+        if joined and parts:
+            rules.append((tuple(parts), joined))
+    return rules
+
+
+def parse_variant_dictionary(text):
+    variants = {}
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if "=" in line:
+            canonical, values = line.split("=", 1)
+            terms = [canonical.strip()] + [value.strip() for value in re.split(r"[,、\s]+", values) if value.strip()]
+        else:
+            terms = [value.strip() for value in re.split(r"[,、\s]+", line) if value.strip()]
+        terms = list(dict.fromkeys(term for term in terms if term))
+        for term in terms:
+            variants[term] = terms
+    return variants
+
+
+def expand_variants(term, variant_dictionary):
+    terms = [term]
+    normalized = normalize_text(term)
+    terms.extend(variant_dictionary.get(term, []))
+    terms.extend(variant_dictionary.get(normalized, []))
+    return list(dict.fromkeys(value for value in terms if value))
+
+
+def normalize_join_rules(rules):
+    normalized = []
+    for item in rules:
+        if len(item) != 2:
+            continue
+        parts, joined = item
+        normalized.append((tuple(parts), joined))
+    return normalized
+
+
+def apply_join_rules(tokens, join_rules):
+    if not join_rules:
+        return tokens
+    result = []
+    index = 0
+    while index < len(tokens):
+        matched = False
+        for parts, joined in join_rules:
+            end = index + len(parts)
+            if tuple(tokens[index:end]) == parts:
+                result.append(joined)
+                index = end
+                matched = True
+                break
+        if not matched:
+            result.append(tokens[index])
+            index += 1
+    return result
+
+
+def apply_join_rules_with_pos(token_pos_pairs, join_rules):
+    if not join_rules:
+        return token_pos_pairs
+    result = []
+    index = 0
+    while index < len(token_pos_pairs):
+        matched = False
+        for parts, joined in join_rules:
+            end = index + len(parts)
+            if tuple(surface for surface, _pos in token_pos_pairs[index:end]) == parts:
+                joined_pos = token_pos_pairs[index][1] if token_pos_pairs[index:end] else "Other"
+                result.append((joined, joined_pos))
+                index = end
+                matched = True
+                break
+        if not matched:
+            result.append(token_pos_pairs[index])
+            index += 1
+    return result
+
+
+def page_tokens(page, join_rules=None, excluded_words=None, pos_filter=None):
+    if pos_filter:
+        if page.token_pos is None:
+            page._token_records = tokenize_text_records(page.text)
+            page.token_pos = [(record["normalized"], record["pos_kh"]) for record in page._token_records]
+            page.tokens = [surface for surface, _pos in page.token_pos]
+        token_pos_pairs = apply_join_rules_with_pos(page.token_pos, join_rules or [])
+        allowed = set(pos_filter)
+        token_pos_pairs = [(surface, pos) for surface, pos in token_pos_pairs if pos in allowed]
+        tokens = [surface for surface, _pos in token_pos_pairs]
+    else:
+        if page.tokens is None:
+            page._token_records = tokenize_text_records(page.text)
+            page.token_pos = [(record["normalized"], record["pos_kh"]) for record in page._token_records]
+            page.tokens = [surface for surface, _pos in page.token_pos]
+        tokens = apply_join_rules(page.tokens, join_rules or [])
+    if excluded_words:
+        wordlist = normalize_wordlist(excluded_words)
+        excluded = {word.casefold() if is_ascii(word) else word for word in wordlist["words"]}
+        regexes = compile_wordlist_regexes(wordlist)
+        tokens = [token for token in tokens if token not in excluded]
+        if regexes:
+            tokens = [token for token in tokens if not any(regex.search(token) for regex in regexes)]
+    return tokens
+
+
+def require_tokenizer(parent=None):
+    engine = morphological_engine_name()
+    if engine is None:
+        message = (
+            "No morphological tokenizer available.\n\n"
+            "Install/configure fugashi+ipadic or esupar. Regex fallback is disabled."
+        )
+        if parent is not None:
+            messagebox.showerror("Tokenizer unavailable", message, parent=parent)
+        raise RuntimeError(message)
+    return engine
+
+
+def keep_token(token):
+    if len(token) < MIN_TOKEN_LEN:
+        return False
+    if token.casefold() in STOPWORDS:
+        return False
+    if re.fullmatch(r"[\W_]+|\d+", token):
+        return False
+    return True
+
+
+def source_document_id(path, suffix=""):
+    base = compact_text(str(Path(path).resolve()))
+    return f"{base}:{compact_text(suffix)}" if suffix else base
+
+
+def make_text_unit(
+    source_path,
+    source_type,
+    unit_type,
+    unit_index,
+    text,
+    page=None,
+    char_start=0,
+    char_end=None,
+    headings=None,
+    title="",
+    author="",
+    document_id=None,
+    document_date="",
+    reference_start=None,
+):
+    source_path = Path(source_path)
+    headings = headings or {}
+    document_id = document_id or source_document_id(source_path)
+    unit_id = f"{document_id}:{unit_type.lower()}:{unit_index}"
+    title_parts = [headings.get(str(level), "") for level in range(1, 6) if headings.get(str(level), "")]
+    document_title = title or " / ".join(title_parts) or source_path.name
+    return TextUnit(
+        unit_id=unit_id,
+        source_path=source_path,
+        source_name=source_path.name,
+        source_type=source_type,
+        document_id=document_id,
+        document_title=document_title,
+        document_author=author,
+        unit_type=unit_type,
+        unit_index=unit_index,
+        page=page,
+        char_start=char_start,
+        char_end=len(text) if char_end is None else char_end,
+        h1=headings.get("1", ""),
+        h2=headings.get("2", ""),
+        h3=headings.get("3", ""),
+        h4=headings.get("4", ""),
+        h5=headings.get("5", ""),
+        document_date=document_date,
+        text=text,
+        reference_start=reference_start,
+    )
+
+
+def build_sentence_units(source_unit):
+    units = []
+    for index, match in enumerate(SENTENCE_PATTERN.finditer(source_unit.text), start=1):
+        text = normalize_text(match.group(0))
+        if not text:
+            continue
+        units.append(
+            make_text_unit(
+                source_unit.path,
+                source_unit.source_type,
+                "Sentence",
+                index,
+                text,
+                page=source_unit.page,
+                char_start=source_unit.char_start + match.start(),
+                char_end=source_unit.char_start + match.end(),
+                headings={str(level): getattr(source_unit, f"h{level}") for level in range(1, 6)},
+                title=source_unit.title,
+                author=source_unit.author,
+                document_id=source_unit.document_id,
+                document_date=getattr(source_unit, "document_date", ""),
+            )
+        )
+    return units
+
+
+def build_paragraph_units(source_unit):
+    units = []
+    for index, match in enumerate(re.finditer(r"\S(?:.*?)(?=\n\s*\n|\Z)", source_unit.text, re.DOTALL), start=1):
+        text = normalize_text(match.group(0))
+        if text:
+            units.append(
+                make_text_unit(
+                    source_unit.path,
+                    source_unit.source_type,
+                    "Paragraph",
+                    index,
+                    text,
+                    page=source_unit.page,
+                    char_start=source_unit.char_start + match.start(),
+                    char_end=source_unit.char_start + match.end(),
+                    headings={str(level): getattr(source_unit, f"h{level}") for level in range(1, 6)},
+                    title=source_unit.title,
+                    author=source_unit.author,
+                    document_id=source_unit.document_id,
+                    document_date=getattr(source_unit, "document_date", ""),
+                )
+            )
+    return units
+
+
+def build_document_unit(units):
+    if not units:
+        return None
+    first = units[0]
+    text = " ".join(unit.text for unit in units if unit.text)
+    return make_text_unit(
+        first.path,
+        first.source_type,
+        "Document",
+        1,
+        text,
+        page=1,
+        headings={},
+        title=result_document_title(first),
+        author=result_document_author(first),
+        document_id=first.document_id,
+        document_date=getattr(first, "document_date", ""),
+    )
+
+
+def build_page_units_from_pdf(pdf_path):
+    units = []
+    with fitz.open(pdf_path) as doc:
+        char_start = 0
+        for page_index, page in enumerate(doc, start=1):
+            raw_text = page.get_text()
+            text = normalize_text(raw_text)
+            if not text:
+                continue
+            units.append(
+                make_text_unit(
+                    pdf_path,
+                    "pdf",
+                    "Page",
+                    page_index,
+                    text,
+                    page=page_index,
+                    char_start=char_start,
+                    char_end=char_start + len(text),
+                    reference_start=find_reference_start(raw_text, text),
+                )
+            )
+            char_start += len(text) + 1
+    return units
+
+
+def normalize_txt_parse_settings(settings=None):
+    merged = dict(DEFAULT_TXT_PARSE_SETTINGS)
+    if settings:
+        merged.update(settings)
+    merged["date_tag"] = str(merged.get("date_tag") or "H1").upper()
+    merged["title_tag"] = str(merged.get("title_tag") or "H2").upper()
+    body_tags = merged.get("body_tags") or DEFAULT_TXT_PARSE_SETTINGS["body_tags"]
+    if isinstance(body_tags, str):
+        body_tags = [tag.strip() for tag in body_tags.split(",") if tag.strip()]
+    merged["body_tags"] = [str(tag).upper() for tag in body_tags if str(tag).upper() in {"H1", "H2", "H3", "H4", "H5"}]
+    if not merged["body_tags"]:
+        merged["body_tags"] = list(DEFAULT_TXT_PARSE_SETTINGS["body_tags"])
+    return merged
+
+
+def heading_matches(path):
+    text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    return text, list(TAG_PATTERN.finditer(text))
+
+
+def txt_corpus_samples(path, settings=None, limit=5):
+    settings = normalize_txt_parse_settings(settings)
+    text, matches = heading_matches(path)
+    samples = []
+    headings = {str(level): "" for level in range(1, 6)}
+    current_date = ""
+    current_title = Path(path).name
+    current_body = []
+    title_level = settings["title_tag"].lstrip("H")
+    date_level = settings["date_tag"].lstrip("H")
+    body_levels = {tag.lstrip("H") for tag in settings["body_tags"]}
+
+    def flush():
+        if current_title and current_body:
+            samples.append(
+                {
+                    "date": current_date,
+                    "title": current_title,
+                    "body": normalize_text(" ".join(current_body))[:500],
+                }
+            )
+
+    for index, match in enumerate(matches):
+        level = match.group(1)
+        value = normalize_text(match.group(2))
+        headings[level] = value
+        for lower in range(int(level) + 1, 6):
+            headings[str(lower)] = ""
+        if level == date_level:
+            current_date = value
+        if level == title_level:
+            flush()
+            current_title = value
+            current_body = []
+
+        body_start = match.end()
+        body_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        body_raw = text[body_start:body_end]
+        body = normalize_text(re.sub(r"<H[1-5]>.*?</H[1-5]>", " ", body_raw, flags=re.IGNORECASE | re.DOTALL))
+        if body and level in body_levels:
+            current_body.append(body)
+        if len(samples) >= limit:
+            break
+    if len(samples) < limit:
+        flush()
+    return samples[:limit]
+
+
+def build_heading_units(path, settings=None):
+    settings = normalize_txt_parse_settings(settings)
+    text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    matches = list(TAG_PATTERN.finditer(text))
+    units = []
+    headings = {str(level): "" for level in range(1, 6)}
+    current_document_id = source_document_id(path)
+    current_document_title = Path(path).name
+    current_document_date = ""
+    title_level = settings["title_tag"].lstrip("H")
+    date_level = settings["date_tag"].lstrip("H")
+    body_levels = {tag.lstrip("H") for tag in settings["body_tags"]}
+
+    for index, match in enumerate(matches):
+        level = match.group(1)
+        value = normalize_text(match.group(2))
+        headings[level] = value
+        for lower in range(int(level) + 1, 6):
+            headings[str(lower)] = ""
+        if level == date_level:
+            current_document_date = value
+        if level == title_level:
+            current_document_title = value
+            current_document_id = source_document_id(path, f"{current_document_date}:{value}:{index}")
+
+        body_start = match.end()
+        body_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        body_raw = text[body_start:body_end]
+        body = normalize_text(re.sub(r"<H[1-5]>.*?</H[1-5]>", " ", body_raw, flags=re.IGNORECASE | re.DOTALL))
+        if not body or level not in body_levels:
+            continue
+        title = current_document_title or " / ".join(headings[key] for key in ("1", "2", "3", "4", "5") if headings[key])
+        units.append(
+            make_text_unit(
+                path,
+                "txt",
+                f"H{level}",
+                len(units) + 1,
+                body,
+                page=len(units) + 1,
+                char_start=body_start,
+                char_end=body_end,
+                headings=dict(headings),
+                title=title,
+                document_id=current_document_id,
+                document_date=current_document_date,
+            )
+        )
+    return units
+
+
+def build_units_for_source(path, unit_type="Page", txt_settings=None):
+    path = Path(path)
+    if path.suffix.casefold() == ".txt":
+        heading_units = build_heading_units(path, txt_settings)
+        if unit_type in {"H1", "H2", "H3", "H4", "H5"}:
+            return [unit for unit in heading_units if unit.unit_type == unit_type] or heading_units
+        if unit_type == "Document":
+            document = build_document_unit(heading_units)
+            return [document] if document else []
+        if unit_type == "Sentence":
+            return [unit for heading in heading_units for unit in build_sentence_units(heading)]
+        if unit_type == "Paragraph":
+            return [unit for heading in heading_units for unit in build_paragraph_units(heading)]
+        return heading_units
+
+    page_units = build_page_units_from_pdf(path)
+    if unit_type == "Document":
+        document = build_document_unit(page_units)
+        return [document] if document else []
+    if unit_type == "Sentence":
+        return [unit for page in page_units for unit in build_sentence_units(page)]
+    if unit_type == "Paragraph":
+        return [unit for page in page_units for unit in build_paragraph_units(page)]
+    return page_units
+
+
+def extract_pdf_pages(pdf_path):
+    return build_page_units_from_pdf(pdf_path)
+
+
+def extract_pdf_pages_job(pdf_path):
+    return extract_pdf_pages(Path(pdf_path))
+
+
+TAG_PATTERN = re.compile(r"<H([1-5])>(.*?)</H\1>", re.IGNORECASE | re.DOTALL)
+
+
+def parse_xml_like_corpus(path, settings=None):
+    return build_heading_units(path, settings)
+
+
+def extract_text_corpus_pages_job(txt_path, settings=None):
+    return parse_xml_like_corpus(Path(txt_path), settings)
+
+
+def document_name(page):
+    return str(page.path)
+
+
+def pages_for_scope(pages, scope, selected_pdf_path=None):
+    if scope == "Selected document" and selected_pdf_path is not None:
+        selected = str(Path(selected_pdf_path).resolve())
+        return [page for page in pages if str(page.path.resolve()) == selected]
+    return pages
+
+
+def units_for_analysis(pages, unit_type):
+    if unit_type == "Page":
+        return pages
+    if unit_type == "Document":
+        grouped = defaultdict(list)
+        for page in pages:
+            grouped[getattr(page, "document_id", str(page.path.resolve()))].append(page)
+        return [
+            unit
+            for unit in (
+                build_document_unit(sorted(items, key=lambda item: getattr(item, "unit_index", item.page or 0)))
+                for items in grouped.values()
+            )
+            if unit
+        ]
+    if unit_type == "Sentence":
+        return [unit for page in pages for unit in build_sentence_units(page)]
+    if unit_type == "Paragraph":
+        return [unit for page in pages for unit in build_paragraph_units(page)]
+    if unit_type in {"H1", "H2", "H3", "H4", "H5"}:
+        selected = [page for page in pages if getattr(page, "unit_type", "") == unit_type]
+        return selected or pages
+    return pages
+
+
+def term_frequencies(pages, limit, join_rules=None, excluded_words=None, pos_filter=None):
+    counts = Counter()
+    for page in pages:
+        counts.update(page_tokens(page, join_rules, excluded_words, pos_filter))
+    return counts.most_common(limit)
+
+
+def frequency_rows(pages, limit, mode="Term frequency", pos_filter=None, excluded_words=None):
+    entries = vocabulary_entries(pages, pos_filter)
+    if excluded_words:
+        wordlist = normalize_wordlist(excluded_words)
+        excluded = {word.casefold() if is_ascii(word) else word for word in wordlist["words"]}
+        regexes = compile_wordlist_regexes(wordlist)
+        entries = [
+            entry
+            for entry in entries
+            if entry.lemma not in excluded and not any(regex.search(entry.lemma) for regex in regexes)
+        ]
+    if mode == "By POS":
+        counts = Counter()
+        for entry in entries:
+            counts[entry.pos_kh] += entry.tf
+        return [(pos, tf, "") for pos, tf in counts.most_common(limit)]
+    if mode == "Document/unit frequency":
+        rows = sorted(entries, key=lambda entry: (entry.df, entry.tf, entry.lemma), reverse=True)
+        return [(entry.lemma, entry.tf, entry.df) for entry in rows[:limit]]
+    rows = sorted(entries, key=lambda entry: (entry.tf, entry.df, entry.lemma), reverse=True)
+    return [(entry.lemma, entry.tf, entry.df) for entry in rows[:limit]]
+
+
+def vocabulary_entries(pages, pos_filter=None):
+    grouped = {}
+    unit_sets = defaultdict(set)
+    document_sets = defaultdict(set)
+    for unit in pages:
+        unit_id = getattr(unit, "unit_id", f"{unit.path}:{unit.page}")
+        document_id = getattr(unit, "document_id", str(unit.path.resolve()))
+        for record in unit_token_records(unit):
+            if pos_filter and record["pos_kh"] not in pos_filter:
+                continue
+            key = (record["lemma"], record["pos_kh"])
+            entry = grouped.setdefault(
+                key,
+                {
+                    "surfaces": Counter(),
+                    "pos_raw": Counter(),
+                    "tf": 0,
+                    "conj_types": Counter(),
+                    "conj_forms": Counter(),
+                },
+            )
+            entry["surfaces"][record["surface"]] += 1
+            if record["pos_raw"]:
+                entry["pos_raw"][record["pos_raw"]] += 1
+            if record["conj_type"]:
+                entry["conj_types"][record["conj_type"]] += 1
+            if record["conj_form"]:
+                entry["conj_forms"][record["conj_form"]] += 1
+            entry["tf"] += 1
+            unit_sets[key].add(unit_id)
+            document_sets[key].add(document_id)
+
+    rows = []
+    for (lemma, pos_kh), values in grouped.items():
+        rows.append(
+            VocabularyEntry(
+                lemma=lemma,
+                surfaces=[surface for surface, _count in values["surfaces"].most_common()],
+                pos_kh=pos_kh,
+                pos_raw=[pos for pos, _count in values["pos_raw"].most_common()],
+                tf=values["tf"],
+                df=len(unit_sets[(lemma, pos_kh)]),
+                conj_types=[value for value, _count in values["conj_types"].most_common()],
+                conj_forms=[value for value, _count in values["conj_forms"].most_common()],
+            )
+        )
+    rows.sort(key=lambda item: (item.tf, item.df, item.lemma), reverse=True)
+    return rows
+
+
+def search_vocabulary(pages, query="", mode="Partial match", target="lemma", pos_filter=None, limit=None):
+    rows = vocabulary_entries(pages, pos_filter)
+    if query:
+        matched = []
+        for row in rows:
+            values = []
+            if target == "surface":
+                values = row.surfaces
+            elif target == "pos":
+                values = [row.pos_kh]
+            elif target == "raw_pos":
+                values = row.pos_raw
+            elif target == "conj_type":
+                values = row.conj_types
+            elif target == "conj_form":
+                values = row.conj_forms
+            else:
+                values = [row.lemma]
+            if any(match_query(value, query, mode) for value in values):
+                matched.append(row)
+        rows = matched
+    return rows if limit is None else rows[:limit]
+
+
+def vocabulary_statistics(pages, pos_filter=None):
+    tf = Counter()
+    df_sets = defaultdict(set)
+    total_tokens = 0
+    analyzed_tokens = 0
+    for unit in pages:
+        unit_id = getattr(unit, "unit_id", f"{unit.path}:{unit.page}")
+        for record in unit_token_records(unit):
+            total_tokens += 1
+            if pos_filter and record["pos_kh"] not in pos_filter:
+                continue
+            analyzed_tokens += 1
+            key = (record["lemma"], record["pos_kh"])
+            tf[key] += 1
+            df_sets[key].add(unit_id)
+    return {
+        "total_tokens": total_tokens,
+        "total_types": len({key for key, count in tf.items() if count}),
+        "analyzed_tokens": analyzed_tokens,
+        "analyzed_types": len(tf),
+        "tf_distribution": Counter(tf.values()),
+        "df_distribution": Counter(len(values) for values in df_sets.values()),
+        "tf_df": [(lemma, pos, count, len(df_sets[(lemma, pos)])) for (lemma, pos), count in tf.items()],
+    }
+
+
+def split_sentences(text):
+    sentences = [normalize_text(match.group(0)) for match in SENTENCE_PATTERN.finditer(text)]
+    return [sentence for sentence in sentences if sentence]
+
+
+def kwic_row_for_token(page, records, index, keyword, context_tokens):
+    left_records = records[max(0, index - context_tokens) : index]
+    right_records = records[index + 1 : index + 1 + context_tokens]
+    left_tokens = [record["normalized"] for record in left_records]
+    right_tokens = [record["normalized"] for record in right_records]
+    return {
+        "pdf": page.pdf,
+        "title": result_document_title(page),
+        "author": result_document_author(page),
+        "path": str(page.path),
+        "page": page.page,
+        "unit_id": getattr(page, "unit_id", ""),
+        "unit_type": getattr(page, "unit_type", ""),
+        "source_filename": page.path.name,
+        "heading_path": " / ".join(getattr(page, f"h{level}", "") for level in range(1, 6) if getattr(page, f"h{level}", "")),
+        "left": " ".join(left_tokens),
+        "keyword": keyword,
+        "right": " ".join(right_tokens),
+        "left_tokens": left_tokens,
+        "right_tokens": right_tokens,
+    }
+
+
+def sort_kwic_rows(rows, sort_key):
+    if not sort_key or sort_key == "document order":
+        return rows
+
+    def token_at(row, side, offset):
+        tokens = row.get(f"{side}_tokens", [])
+        if side == "left":
+            return tokens[-offset] if len(tokens) >= offset else ""
+        return tokens[offset - 1] if len(tokens) >= offset else ""
+
+    def key(row):
+        if sort_key in {"title", "author", "keyword"}:
+            return row.get(sort_key, "")
+        if sort_key.startswith("L") and sort_key[1:].isdigit():
+            return token_at(row, "left", int(sort_key[1:]))
+        if sort_key.startswith("R") and sort_key[1:].isdigit():
+            return token_at(row, "right", int(sort_key[1:]))
+        return row.get(sort_key, "")
+
+    return sorted(rows, key=key)
+
+
+def token_kwic(
+    pages,
+    term,
+    context_tokens=10,
+    offset=0,
+    limit=None,
+    variant_dictionary=None,
+    target="normalized",
+    mode="Complete match",
+    pos_filter=None,
+    sort_key="document order",
+):
+    terms = {
+        value.casefold() if is_ascii(value) else value
+        for value in expand_variants(normalize_text(term), variant_dictionary or {})
+    }
+    rows = []
+    max_rows = None if limit is None else max(0, limit)
+    for page in pages:
+        records = unit_token_records(page)
+        for index, record in enumerate(records):
+            if pos_filter and record["pos_kh"] not in pos_filter:
+                continue
+            value = record_value(record, target)
+            comparable = value.casefold() if is_ascii(value) else value
+            if mode == "Complete match":
+                matched = comparable in terms
+            else:
+                matched = any(match_query(value, query, mode) for query in terms)
+            if not matched:
+                continue
+            rows.append(kwic_row_for_token(page, records, index, value, context_tokens))
+    rows = sort_kwic_rows(rows, sort_key)
+    sliced = rows[offset : None if max_rows is None else offset + max_rows]
+    return sliced, max_rows is not None and offset + max_rows < len(rows)
+
+
+def sentence_kwic(pages, term, regex=False, normalized=False, offset=0, limit=None, variant_dictionary=None):
+    rows = []
+    seen_matches = 0
+    max_rows = None if limit is None else max(0, limit)
+    terms = expand_variants(term, variant_dictionary or {})
+    patterns = []
+    if regex:
+        patterns = [re.compile(term, re.IGNORECASE if is_ascii(term) else 0)]
+    else:
+        for value in terms:
+            flags = re.IGNORECASE if is_ascii(value) else 0
+            patterns.append(re.compile(re.escape(normalize_text(value) if normalized else value), flags))
+
+    for page in pages:
+        for sentence in split_sentences(page.text):
+            searchable = normalize_text(sentence) if normalized else sentence
+            if not any(pattern.search(searchable) for pattern in patterns):
+                continue
+            if seen_matches < offset:
+                seen_matches += 1
+                continue
+            if max_rows is not None and len(rows) >= max_rows:
+                return rows, True
+            rows.append(
+                {
+                    "pdf": page.pdf,
+                    "title": result_document_title(page),
+                    "author": result_document_author(page),
+                    "path": str(page.path),
+                    "page": page.page,
+                    "unit_id": getattr(page, "unit_id", ""),
+                    "unit_type": getattr(page, "unit_type", ""),
+                    "source_filename": page.path.name,
+                    "heading_path": " / ".join(
+                        getattr(page, f"h{level}", "") for level in range(1, 6) if getattr(page, f"h{level}", "")
+                    ),
+                    "left": "",
+                    "keyword": term,
+                    "right": sentence,
+                    "left_tokens": [],
+                    "right_tokens": [],
+                }
+            )
+            seen_matches += 1
+    return rows, False
+
+
+def term_collocates(pages, term, window=5, limit=100, variant_dictionary=None, pos_filter=None, excluded_words=None):
+    target_terms = {
+        value.casefold() if is_ascii(value) else value
+        for value in expand_variants(normalize_text(term), variant_dictionary or {})
+    }
+    collocates = Counter()
+    target_count = 0
+    for page in pages:
+        tokens = page_tokens(page, excluded_words=excluded_words, pos_filter=pos_filter)
+        for index, token in enumerate(tokens):
+            comparable = token.casefold() if is_ascii(token) else token
+            if comparable not in target_terms:
+                continue
+            target_count += 1
+            for neighbor in tokens[max(0, index - window) : index] + tokens[index + 1 : index + 1 + window]:
+                collocates[neighbor] += 1
+    return target_count, collocates.most_common(limit)
+
+
+def keyword_comparison(focus_pages, reference_pages, limit=100, pos_filter=None, excluded_words=None):
+    focus_counts = Counter()
+    ref_counts = Counter()
+    for page in focus_pages:
+        focus_counts.update(page_tokens(page, excluded_words=excluded_words, pos_filter=pos_filter))
+    for page in reference_pages:
+        ref_counts.update(page_tokens(page, excluded_words=excluded_words, pos_filter=pos_filter))
+    focus_total = sum(focus_counts.values())
+    ref_total = sum(ref_counts.values())
+    rows = []
+    for term, count in focus_counts.items():
+        ref_count = ref_counts[term]
+        score = log_likelihood(count, focus_total, ref_count, ref_total)
+        ratio = (count / focus_total) / ((ref_count / ref_total) if ref_total and ref_count else (0.5 / max(ref_total, 1)))
+        rows.append((term, count, ref_count, score, ratio))
+    rows.sort(key=lambda row: (row[3], row[4]), reverse=True)
+    return rows[:limit]
+
+
+def log_likelihood(a, total_a, b, total_b):
+    if total_a == 0 or total_b == 0:
+        return 0.0
+    e1 = total_a * (a + b) / (total_a + total_b)
+    e2 = total_b * (a + b) / (total_a + total_b)
+    score = 0.0
+    if a > 0 and e1 > 0:
+        score += a * math.log(a / e1)
+    if b > 0 and e2 > 0:
+        score += b * math.log(b / e2)
+    return 2 * score
+
+
+def grouped_documents(pages):
+    grouped = defaultdict(list)
+    for page in pages:
+        grouped[getattr(page, "document_id", str(page.path.resolve()))].append(page)
+    docs = []
+    for document_id, doc_pages in grouped.items():
+        first = sorted(doc_pages, key=lambda item: item.page or getattr(item, "unit_index", 0))[0]
+        sorted_pages = sorted(doc_pages, key=lambda item: item.page or getattr(item, "unit_index", 0))
+        docs.append(
+            {
+                "path": str(first.path.resolve()),
+                "document_id": document_id,
+                "title": result_document_title(first),
+                "author": result_document_author(first),
+                "pages": sorted_pages,
+                "text": " ".join(page.text for page in sorted_pages),
+            }
+        )
+    docs.sort(key=lambda item: item["title"])
+    return docs
+
+
+def script_category(char):
+    code = ord(char)
+    if 0x3040 <= code <= 0x309F:
+        return "Hiragana"
+    if 0x30A0 <= code <= 0x30FF:
+        return "Katakana"
+    if 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF:
+        return "Kanji"
+    if char.isascii() and char.isalpha():
+        return "Latin"
+    if char.isdigit() or ("０" <= char <= "９"):
+        return "Number"
+    return "Other"
+
+
+def script_profiles(pages):
+    rows = []
+    for doc in grouped_documents(pages):
+        counts = Counter(script_category(char) for char in doc["text"] if not char.isspace())
+        rows.append((doc["title"], counts))
+    return rows
+
+
+def pos_profiles(pages, join_rules=None, excluded_words=None):
+    rows = []
+    for doc in grouped_documents(pages):
+        counts = Counter()
+        for page in doc["pages"]:
+            if page.token_pos is None:
+                page.token_pos = tokenize_text_with_pos(page.text)
+            for _surface, pos in apply_join_rules_with_pos(page.token_pos, join_rules or []):
+                counts[pos] += 1
+        rows.append((doc["title"], counts))
+    return rows
+
+
+def document_term_matrix(pages, top_terms=25, pos_filter=None, excluded_words=None):
+    docs = grouped_documents(pages)
+    doc_counts = []
+    totals = Counter()
+    for doc in docs:
+        counts = Counter()
+        for page in doc["pages"]:
+            counts.update(page_tokens(page, excluded_words=excluded_words, pos_filter=pos_filter))
+        doc_counts.append((doc["title"], counts))
+        totals.update(counts)
+    terms = [term for term, _count in totals.most_common(top_terms)]
+    return terms, doc_counts
+
+
+def document_year(doc):
+    text = f"{doc['title']} {doc['text'][:300]}"
+    match = re.search(r"(?:19|20)\d{2}", text)
+    return match.group(0) if match else "Unknown"
+
+
+def timeline_counts(pages, term=None):
+    rows = []
+    pattern = None
+    if term:
+        pattern = re.compile(re.escape(term), re.IGNORECASE if is_ascii(term) else 0)
+    counts = Counter()
+    for doc in grouped_documents(pages):
+        year = document_year(doc)
+        if pattern:
+            counts[year] += len(pattern.findall(doc["text"]))
+        else:
+            counts[year] += 1
+    return sorted(counts.items(), key=lambda item: item[0])
+
+
+def similarity_points(pages, top_terms=50, pos_filter=None, excluded_words=None):
+    terms, doc_counts = document_term_matrix(pages, top_terms, pos_filter, excluded_words)
+    if not terms:
+        return []
+    vectors = []
+    for title, counts in doc_counts:
+        total = sum(counts.values()) or 1
+        vectors.append((title, [counts[term] / total for term in terms]))
+    if len(vectors) == 1:
+        return [(vectors[0][0], 0.5, 0.5)]
+    points = []
+    first_axis = [vector[0] for _title, vector in vectors]
+    second_axis = [vector[1] if len(vector) > 1 else 0 for _title, vector in vectors]
+    min_x, max_x = min(first_axis), max(first_axis)
+    min_y, max_y = min(second_axis), max(second_axis)
+    for title, vector in vectors:
+        raw_x = vector[0]
+        raw_y = vector[1] if len(vector) > 1 else 0
+        x = 0.5 if max_x == min_x else (raw_x - min_x) / (max_x - min_x)
+        y = 0.5 if max_y == min_y else (raw_y - min_y) / (max_y - min_y)
+        points.append((title, x, y))
+    return points
+
+
+def compound_candidates(
+    pages,
+    limit=200,
+    min_count=2,
+    pos_filter=None,
+    excluded_words=None,
+):
+    unigram_counts = Counter()
+    pair_counts = Counter()
+    total_pairs = 0
+    total_tokens = 0
+
+    for page in pages:
+        tokens = page_tokens(page, join_rules=None, excluded_words=excluded_words, pos_filter=pos_filter)
+        if len(tokens) < 2:
+            unigram_counts.update(tokens)
+            total_tokens += len(tokens)
+            continue
+        unigram_counts.update(tokens)
+        total_tokens += len(tokens)
+        for left, right in zip(tokens, tokens[1:]):
+            if left == right:
+                continue
+            if not likely_compound_parts(left, right):
+                continue
+            pair_counts[(left, right)] += 1
+            total_pairs += 1
+
+    if total_pairs == 0 or total_tokens == 0:
+        return []
+
+    candidates = []
+    for (left, right), count in pair_counts.items():
+        if count < min_count:
+            continue
+        expected = (unigram_counts[left] * unigram_counts[right]) / max(total_tokens, 1)
+        score = count / max(expected, 0.000001)
+        joined = join_compound_parts(left, right)
+        candidates.append(CompoundCandidate(joined, (left, right), count, score, unigram_counts[left], unigram_counts[right]))
+
+    candidates.sort(key=lambda item: (item.score, item.count), reverse=True)
+    return candidates[:limit]
+
+
+def likely_compound_parts(left, right):
+    if not left or not right:
+        return False
+    if is_ascii(left) and is_ascii(right):
+        return False
+    if re.search(r"\s", left + right):
+        return False
+    if re.fullmatch(r"[\W_]+|\d+", left) or re.fullmatch(r"[\W_]+|\d+", right):
+        return False
+    return True
+
+
+def join_compound_parts(left, right):
+    return f"{left} {right}" if is_ascii(left + right) else f"{left}{right}"
+
+
+def page_token_windows(page, join_rules=None, excluded_words=None, unit="Sliding window", window_size=100, pos_filter=None):
+    tokens = page_tokens(page, join_rules, excluded_words, pos_filter)
+    if not tokens:
+        return []
+    if unit == "Page":
+        return [set(tokens)]
+
+    window_size = max(10, int(window_size))
+    step = max(1, window_size // 2)
+    windows = []
+    if len(tokens) <= window_size:
+        return [set(tokens)]
+    for start in range(0, len(tokens), step):
+        chunk = tokens[start : start + window_size]
+        if len(chunk) < 2:
+            continue
+        windows.append(set(chunk))
+        if start + window_size >= len(tokens):
+            break
+    return windows
+
+
+def score_cooccurrence(metric, pair_count, left_count, right_count, unit_count):
+    if pair_count <= 0 or left_count <= 0 or right_count <= 0:
+        return 0.0
+    if metric == "Dice":
+        return (2 * pair_count) / (left_count + right_count)
+    if metric == "Cosine":
+        return pair_count / math.sqrt(left_count * right_count)
+    if metric == "PMI":
+        return math.log2((pair_count * unit_count) / (left_count * right_count))
+    if metric == "Normalized PMI":
+        p_xy = pair_count / unit_count
+        if p_xy <= 0:
+            return 0.0
+        if p_xy == 1:
+            return 1.0
+        pmi = math.log2((pair_count * unit_count) / (left_count * right_count))
+        return pmi / -math.log2(p_xy)
+    union_count = left_count + right_count - pair_count
+    return pair_count / union_count if union_count else 0.0
+
+
+def cooccurrence_network(
+    pages,
+    top_terms=50,
+    top_edges=100,
+    min_score=0.0,
+    min_term_count=2,
+    max_term_percent=80.0,
+    min_cooccurrences=2,
+    metric="Jaccard",
+    unit="Sliding window",
+    window_size=100,
+    join_rules=None,
+    excluded_words=None,
+    pos_filter=None,
+):
+    token_sets = []
+    term_units = defaultdict(set)
+
+    source_pages = pages if unit == "Sliding window" else units_for_analysis(pages, unit)
+    window_unit = unit if unit == "Sliding window" else "Page"
+    for page in source_pages:
+        for tokens in page_token_windows(page, join_rules, excluded_words, window_unit, window_size, pos_filter):
+            if len(tokens) < 2:
+                continue
+            unit_index = len(token_sets)
+            token_sets.append(tokens)
+            for token in tokens:
+                term_units[token].add(unit_index)
+
+    unit_count = len(token_sets)
+    if unit_count == 0:
+        return [], {}, {}
+
+    max_term_count = max(1, math.floor(unit_count * (max_term_percent / 100)))
+    node_weights = Counter({term: len(unit_ids) for term, unit_ids in term_units.items()})
+    candidate_terms = [
+        term
+        for term, count in node_weights.most_common()
+        if count >= min_term_count and count <= max_term_count
+    ][:top_terms]
+    candidate_set = set(candidate_terms)
+    pair_counts = Counter()
+
+    for tokens in token_sets:
+        terms = sorted(tokens.intersection(candidate_set))
+        for left, right in combinations(terms, 2):
+            pair_counts[(left, right)] += 1
+
+    edges = []
+    for (left, right), pair_count in pair_counts.items():
+        if pair_count < min_cooccurrences:
+            continue
+        score = score_cooccurrence(
+            metric,
+            pair_count,
+            len(term_units[left]),
+            len(term_units[right]),
+            unit_count,
+        )
+        if score < min_score:
+            continue
+        edges.append(CooccurrenceEdge(left, right, score, pair_count, metric))
+
+    edges.sort(key=lambda edge: (edge.score, edge.count), reverse=True)
+    edges = edges[:top_edges]
+    visible_terms = {term for edge in edges for term in (edge.left, edge.right)}
+    visible_weights = {term: node_weights[term] for term in visible_terms}
+    metadata = {
+        "unit_count": unit_count,
+        "metric": metric,
+        "unit": unit,
+        "window_size": window_size,
+        "pos_filter": list(pos_filter or []),
+    }
+    return edges, visible_weights, metadata
+
+
+def cooccurrence_edge_examples(pages, left, right, limit=25):
+    examples = []
+    left_pattern = re.compile(re.escape(left), re.IGNORECASE if is_ascii(left) else 0)
+    right_pattern = re.compile(re.escape(right), re.IGNORECASE if is_ascii(right) else 0)
+
+    for page in pages:
+        text = page.text
+        left_match = left_pattern.search(text)
+        right_match = right_pattern.search(text)
+        if not left_match or not right_match:
+            continue
+        start = max(0, min(left_match.start(), right_match.start()) - 120)
+        end = min(len(text), max(left_match.end(), right_match.end()) + 120)
+        examples.append(
+            {
+                "title": result_document_title(page),
+                "author": result_document_author(page),
+                "page": page.page,
+                "snippet": text[start:end].strip(),
+            }
+        )
+        if len(examples) >= limit:
+            break
+    return examples
+
+
+def searchable_page_text(page, references_started, exclude_references):
+    if not exclude_references:
+        return page.text, references_started
+    if references_started:
+        return "", True
+    if page.reference_start is None:
+        return page.text, False
+    return page.text[: page.reference_start], True
+
+
+def result_document_title(page):
+    return page.title or page.pdf or page.path.name
+
+
+def result_document_author(page):
+    return page.author or ""
+
+
+def reference_text_by_document(pages):
+    grouped = defaultdict(list)
+    for page in pages:
+        grouped[page.path].append(page)
+
+    references = {}
+    for path, doc_pages in grouped.items():
+        chunks = []
+        references_started = False
+        for page in sorted(doc_pages, key=lambda item: item.page):
+            if references_started:
+                chunks.append(page.text)
+                continue
+            if page.reference_start is not None:
+                chunks.append(page.text[page.reference_start :])
+                references_started = True
+        text = normalize_text(" ".join(chunks))
+        if text:
+            references[str(path.resolve())] = text
+    return references
+
+
+def extract_citation_name_frequencies(pages):
+    references = reference_text_by_document(pages)
+    totals = Counter()
+    per_document = defaultdict(Counter)
+    examples = defaultdict(list)
+
+    split_pattern = re.compile(r"(?=(?:[A-Z][A-Za-z'’.-]+,\s+[A-Z]|[\u3400-\u9fff々〆ヶ]{2,12}\s*[（(]?(?:19|20)\d{2}))")
+    year_pattern = re.compile(r"(?:19|20)\d{2}")
+    english_name_pattern = re.compile(r"\b([A-Z][A-Za-z'’.-]+),\s*(?:[A-Z](?:\.\s*)?){1,4}")
+    english_year_pattern = re.compile(r"\b([A-Z][A-Za-z'’.-]{2,})\s+(?:19|20)\d{2}")
+    cjk_name_pattern = re.compile(r"([\u3400-\u9fff々〆ヶ]{2,12})\s*[（(]?(?:19|20)\d{2}")
+
+    for page in pages:
+        per_document[result_document_title(page)]
+
+    first_pages = {}
+    for page in pages:
+        key = str(page.path.resolve())
+        first_pages.setdefault(key, page)
+
+    for document_key, reference_text in references.items():
+        page = first_pages.get(document_key)
+        document = result_document_title(page) if page else Path(document_key).name
+        chunks = [chunk.strip(" .;:") for chunk in split_pattern.split(reference_text) if chunk.strip()]
+        for chunk in chunks:
+            year_match = year_pattern.search(chunk)
+            lead = chunk[: year_match.start()] if year_match else chunk[:160]
+            found = []
+            found.extend(match.group(1).strip() for match in english_name_pattern.finditer(lead))
+            found.extend(match.group(1).strip() for match in english_year_pattern.finditer(chunk[:100]))
+            found.extend(match.group(1).strip() for match in cjk_name_pattern.finditer(chunk[:80]))
+
+            for name in dict.fromkeys(found):
+                if len(name) < 2:
+                    continue
+                totals[name] += 1
+                per_document[document][name] += 1
+                if len(examples[name]) < 3:
+                    examples[name].append(chunk[:220])
+
+    return totals, per_document, examples
+
+
+def search_kwic(
+    pages,
+    term,
+    context_chars,
+    exclude_references=False,
+    offset=0,
+    limit=None,
+    regex=False,
+    normalized=False,
+    variant_dictionary=None,
+    match_mode="literal",
+):
+    term = normalize_text(term)
+    if not term:
+        return [], False
+
+    terms = expand_variants(term, variant_dictionary or {})
+    flags = re.IGNORECASE if is_ascii(term) else 0
+    if regex or match_mode == "regex":
+        patterns = [re.compile(term, flags)]
+    else:
+        patterns = []
+        for value in terms:
+            needle = normalize_text(value) if normalized else value
+            escaped = re.escape(needle)
+            if match_mode == "complete match" and is_ascii(needle):
+                escaped = rf"\b{escaped}\b"
+            elif match_mode == "forward match" and is_ascii(needle):
+                escaped = rf"\b{escaped}"
+            elif match_mode == "backward match" and is_ascii(needle):
+                escaped = rf"{escaped}\b"
+            patterns.append(re.compile(escaped, re.IGNORECASE if is_ascii(value) else 0))
+    rows = []
+    seen_matches = 0
+    has_more = False
+    references_started_by_document = defaultdict(bool)
+    max_rows = None if limit is None else max(0, limit)
+
+    for page in pages:
+        document_key = str(page.path.resolve())
+        searchable_text, references_started = searchable_page_text(
+            page,
+            references_started_by_document[document_key],
+            exclude_references,
+        )
+        references_started_by_document[document_key] = references_started
+
+        searchable = normalize_text(searchable_text) if normalized else searchable_text
+        for match in sorted((match for pattern in patterns for match in pattern.finditer(searchable)), key=lambda item: item.start()):
+            if seen_matches < offset:
+                seen_matches += 1
+                continue
+            if max_rows is not None and len(rows) >= max_rows:
+                has_more = True
+                return rows, has_more
+            left = searchable_text[max(0, match.start() - context_chars) : match.start()]
+            keyword = searchable_text[match.start() : match.end()]
+            right = searchable_text[match.end() : match.end() + context_chars]
+            rows.append(
+                {
+                    "pdf": page.pdf,
+                    "title": result_document_title(page),
+                    "author": result_document_author(page),
+                    "path": str(page.path),
+                    "page": page.page,
+                    "unit_id": getattr(page, "unit_id", ""),
+                    "unit_type": getattr(page, "unit_type", ""),
+                    "source_filename": page.path.name,
+                    "heading_path": " / ".join(
+                        getattr(page, f"h{level}", "") for level in range(1, 6) if getattr(page, f"h{level}", "")
+                    ),
+                    "left": left.strip(),
+                    "keyword": keyword,
+                    "right": right.strip(),
+                    "left_tokens": [],
+                    "right_tokens": [],
+                }
+            )
+            seen_matches += 1
+
+    return rows, has_more
+
+
+def parse_codebook(text):
+    codes = {}
+    current_code = None
+
+    for line_number, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        if line.startswith("#") or line.startswith("*"):
+            current_code = line[1:].strip()
+            if not current_code:
+                raise ValueError(f"Empty code name on line {line_number}")
+            codes.setdefault(current_code, [])
+            continue
+
+        if current_code is None:
+            raise ValueError(f"Terms before first #codename on line {line_number}")
+
+        terms = [term.strip() for term in line.split(",") if term.strip()]
+        codes[current_code].extend(terms)
+
+    return {code: list(dict.fromkeys(terms)) for code, terms in codes.items() if terms}
+
+
+def clean_bib_value(value):
+    value = normalize_text(value)
+    value = value.replace("\\&", "&").replace("\\_", "_")
+    value = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?(?:\{([^{}]*)\})?", r"\1", value)
+    return normalize_text(value.replace("{", "").replace("}", ""))
+
+
+def read_bib_value(text, start):
+    while start < len(text) and text[start].isspace():
+        start += 1
+    if start >= len(text):
+        return "", start
+    if text[start] in "{(":
+        open_char = text[start]
+        close_char = "}" if open_char == "{" else ")"
+        depth = 0
+        cursor = start
+        while cursor < len(text):
+            char = text[cursor]
+            if char == open_char:
+                depth += 1
+            elif char == close_char:
+                depth -= 1
+                if depth == 0:
+                    return text[start + 1 : cursor], cursor + 1
+            cursor += 1
+        return text[start + 1 :], len(text)
+    if text[start] == '"':
+        cursor = start + 1
+        escaped = False
+        while cursor < len(text):
+            char = text[cursor]
+            if char == '"' and not escaped:
+                return text[start + 1 : cursor], cursor + 1
+            escaped = char == "\\" and not escaped
+            if char != "\\":
+                escaped = False
+            cursor += 1
+        return text[start + 1 :], len(text)
+    cursor = start
+    while cursor < len(text) and text[cursor] != ",":
+        cursor += 1
+    return text[start:cursor].strip(), cursor
+
+
+def parse_bib_entry(raw_entry, source):
+    header_match = re.match(r"@\s*[\w-]+\s*[{(]\s*([^,\s]+)\s*,", raw_entry, re.DOTALL)
+    if not header_match:
+        return None
+    key = header_match.group(1).strip()
+    fields_text = raw_entry[header_match.end() : -1]
+    fields = {}
+    index = 0
+    while index < len(fields_text):
+        field_match = re.search(r"([A-Za-z][\w-]*)\s*=", fields_text[index:])
+        if not field_match:
+            break
+        name = field_match.group(1).casefold()
+        value_start = index + field_match.end()
+        value, value_end = read_bib_value(fields_text, value_start)
+        fields[name] = clean_bib_value(value)
+        index = value_end + 1
+    title = fields.get("title", "")
+    if not title:
+        return None
+    author = fields.get("author", "") or fields.get("editor", "")
+    year_match = re.search(r"(?:19|20)\d{2}", fields.get("year", ""))
+    return BibEntry(
+        key=key,
+        title=title,
+        author=author,
+        year=year_match.group(0) if year_match else "",
+        source=str(source),
+        fields=fields,
+    )
+
+
+def parse_bibtex_file(path):
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    entries = []
+    index = 0
+    while True:
+        at_index = text.find("@", index)
+        if at_index == -1:
+            break
+        brace_index = text.find("{", at_index)
+        paren_index = text.find("(", at_index)
+        open_index = min([pos for pos in [brace_index, paren_index] if pos != -1], default=-1)
+        if open_index == -1:
+            break
+        close_char = "}" if text[open_index] == "{" else ")"
+        depth = 0
+        cursor = open_index
+        while cursor < len(text):
+            char = text[cursor]
+            if char == text[open_index]:
+                depth += 1
+            elif char == close_char:
+                depth -= 1
+                if depth == 0:
+                    break
+            cursor += 1
+        if cursor >= len(text):
+            break
+        entry = parse_bib_entry(text[at_index : cursor + 1], path)
+        if entry:
+            entries.append(entry)
+        index = cursor + 1
+    return entries
+
+
+def read_bibtex_path(path):
+    path = Path(path)
+    paths = []
+    if path.is_dir():
+        for pattern in ("*.bib", "*.bibtex", "*.bbtex"):
+            paths.extend(path.rglob(pattern))
+    elif path.is_file():
+        paths = [path]
+    entries = []
+    for bib_path in sorted(set(paths)):
+        entries.extend(parse_bibtex_file(bib_path))
+    return entries
+
+
+def bib_filename_hints(entry):
+    hints = []
+    fields = entry.fields or {}
+    for field in ("file", "pdf", "url", "eprint"):
+        value = fields.get(field, "")
+        for part in re.split(r"[:;|,\s]+", value):
+            if part.casefold().endswith(".pdf"):
+                hints.append(Path(part).name.casefold())
+                hints.append(Path(part).stem.casefold())
+    return hints
+
+
+def match_bib_entry_to_document(entry, pdf_path, compact_doc, compact_title=None):
+    pdf_name = pdf_path.name.casefold()
+    pdf_stem = pdf_path.stem.casefold()
+    if any(hint and (hint in pdf_name or hint in pdf_stem) for hint in bib_filename_hints(entry)):
+        return 100
+    compact_title = compact_title if compact_title is not None else compact_text(entry.title)
+    if len(compact_title) < 4:
+        return 0
+    position = compact_doc.find(compact_title)
+    if position == -1:
+        return 0
+    return max(40, 90 - (position // 500))
+
+
+def match_bib_titles_to_pages(pages, entries):
+    if not entries:
+        return {}
+    compact_titles = {entry.key: compact_text(entry.title) for entry in entries}
+    grouped = defaultdict(list)
+    for page in pages:
+        grouped[page.path].append(page)
+    matches = {}
+    for pdf_path, doc_pages in grouped.items():
+        text = " ".join(page.text for page in doc_pages)
+        compact_doc = compact_text(text)
+        scored = [
+            (match_bib_entry_to_document(entry, pdf_path, compact_doc, compact_titles[entry.key]), len(entry.title), entry)
+            for entry in entries
+        ]
+        scored = [item for item in scored if item[0] > 0]
+        if not scored:
+            continue
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        matches[str(pdf_path.resolve())] = scored[0][2]
+    return matches
+
+
+def json_dumps(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def json_loads(value):
+    try:
+        return json.loads(value)
+    except Exception:
+        return {}
+
+
+def search_code_kwic(pages, code_name, terms, context_chars, exclude_references=False, offset=0, limit=None):
+    rows = []
+    seen = set()
+    seen_matches = 0
+    max_rows = None if limit is None else max(0, limit)
+
+    for term in terms:
+        term_rows, _has_more = search_kwic(pages, term, context_chars, exclude_references)
+        for row in term_rows:
+            dedup_key = (row["path"], row["page"], row["left"], row["keyword"], row["right"], code_name)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            if seen_matches < offset:
+                seen_matches += 1
+                continue
+            if max_rows is not None and len(rows) >= max_rows:
+                return rows, True
+            row["code"] = code_name
+            row["search_term"] = term
+            rows.append(row)
+            seen_matches += 1
+
+    return rows, False
+
+
+def code_frequencies(pages, codes, exclude_references=False):
+    totals = Counter()
+    per_document = defaultdict(Counter)
+    for page in pages:
+        per_document[page.pdf]
+
+    compiled = {}
+    for code_name, terms in codes.items():
+        normalized_terms = [normalize_text(term) for term in terms if normalize_text(term)]
+        if not normalized_terms:
+            continue
+        flags = re.IGNORECASE
+        pattern = re.compile("|".join(re.escape(term) for term in sorted(normalized_terms, key=len, reverse=True)), flags)
+        compiled[code_name] = pattern
+
+    references_started_by_document = defaultdict(bool)
+    for page in pages:
+        document_key = str(page.path.resolve())
+        searchable_text, references_started = searchable_page_text(
+            page,
+            references_started_by_document[document_key],
+            exclude_references,
+        )
+        references_started_by_document[document_key] = references_started
+        if not searchable_text:
+            continue
+        for code_name, pattern in compiled.items():
+            count = sum(1 for _match in pattern.finditer(searchable_text))
+            if count:
+                totals[code_name] += count
+                per_document[page.pdf][code_name] += count
+
+    return totals, per_document
+
+
+def init_project_db(conn):
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pdf_paths (
+            id INTEGER PRIMARY KEY,
+            path TEXT NOT NULL UNIQUE,
+            sort_order INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS codes (
+            name TEXT NOT NULL,
+            term TEXT NOT NULL,
+            sort_order INTEGER NOT NULL,
+            PRIMARY KEY (name, term)
+        );
+        CREATE TABLE IF NOT EXISTS bib_entries (
+            key TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            author TEXT NOT NULL DEFAULT '',
+            year TEXT NOT NULL,
+            source TEXT NOT NULL,
+            fields_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS indexed_pages (
+            path TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            page INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            reference_start INTEGER,
+            tokens_json TEXT,
+            title TEXT NOT NULL DEFAULT '',
+            author TEXT NOT NULL DEFAULT '',
+            source_type TEXT NOT NULL DEFAULT 'pdf',
+            PRIMARY KEY (path, page)
+        );
+        CREATE TABLE IF NOT EXISTS document_metadata (
+            path TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            author TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS documents (
+            document_id TEXT PRIMARY KEY,
+            source_path TEXT NOT NULL,
+            source_name TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            author TEXT NOT NULL DEFAULT '',
+            document_date TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS text_units (
+            unit_id TEXT PRIMARY KEY,
+            document_id TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            source_name TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            document_title TEXT NOT NULL DEFAULT '',
+            document_author TEXT NOT NULL DEFAULT '',
+            document_date TEXT NOT NULL DEFAULT '',
+            unit_type TEXT NOT NULL,
+            unit_index INTEGER NOT NULL,
+            page INTEGER,
+            char_start INTEGER NOT NULL,
+            char_end INTEGER NOT NULL,
+            h1 TEXT NOT NULL DEFAULT '',
+            h2 TEXT NOT NULL DEFAULT '',
+            h3 TEXT NOT NULL DEFAULT '',
+            h4 TEXT NOT NULL DEFAULT '',
+            h5 TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL,
+            reference_start INTEGER,
+            FOREIGN KEY(document_id) REFERENCES documents(document_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_text_units_document_id ON text_units(document_id);
+        CREATE INDEX IF NOT EXISTS idx_text_units_type ON text_units(unit_type);
+        CREATE TABLE IF NOT EXISTS tokens (
+            token_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            unit_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            surface TEXT NOT NULL,
+            lemma TEXT NOT NULL,
+            normalized TEXT NOT NULL,
+            pos_raw TEXT NOT NULL DEFAULT '',
+            pos_kh TEXT NOT NULL DEFAULT '',
+            conj_type TEXT NOT NULL DEFAULT '',
+            conj_form TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY(unit_id) REFERENCES text_units(unit_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_tokens_unit_id ON tokens(unit_id);
+        CREATE INDEX IF NOT EXISTS idx_tokens_lemma ON tokens(lemma);
+        CREATE INDEX IF NOT EXISTS idx_tokens_surface ON tokens(surface);
+        CREATE INDEX IF NOT EXISTS idx_tokens_normalized ON tokens(normalized);
+        CREATE INDEX IF NOT EXISTS idx_tokens_pos_kh ON tokens(pos_kh);
+        CREATE TABLE IF NOT EXISTS token_stats (
+            term TEXT NOT NULL,
+            pos_kh TEXT NOT NULL,
+            term_frequency INTEGER NOT NULL,
+            unit_frequency INTEGER NOT NULL,
+            document_frequency INTEGER NOT NULL,
+            PRIMARY KEY(term, pos_kh)
+        );
+        """
+    )
+    ensure_column(conn, "bib_entries", "author", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(conn, "indexed_pages", "title", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(conn, "indexed_pages", "author", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(conn, "indexed_pages", "source_type", "TEXT NOT NULL DEFAULT 'pdf'")
+    ensure_column(conn, "documents", "document_date", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(conn, "text_units", "document_date", "TEXT NOT NULL DEFAULT ''")
+    migrate_documents_source_path_unique(conn)
+
+
+def migrate_documents_source_path_unique(conn):
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'documents'").fetchone()
+    if not row or "source_path TEXT NOT NULL UNIQUE" not in (row[0] or ""):
+        return
+    conn.executescript(
+        """
+        ALTER TABLE documents RENAME TO documents_old;
+        CREATE TABLE documents (
+            document_id TEXT PRIMARY KEY,
+            source_path TEXT NOT NULL,
+            source_name TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            author TEXT NOT NULL DEFAULT '',
+            document_date TEXT NOT NULL DEFAULT ''
+        );
+        INSERT OR REPLACE INTO documents(document_id, source_path, source_name, source_type, title, author, document_date)
+        SELECT document_id, source_path, source_name, source_type, title, author, document_date
+        FROM documents_old;
+        DROP TABLE documents_old;
+        """
+    )
+
+
+def rebuild_token_stats(conn):
+    conn.execute("DELETE FROM token_stats")
+    conn.execute(
+        """
+        INSERT INTO token_stats(term, pos_kh, term_frequency, unit_frequency, document_frequency)
+        SELECT
+            tokens.normalized,
+            tokens.pos_kh,
+            COUNT(*) AS term_frequency,
+            COUNT(DISTINCT tokens.unit_id) AS unit_frequency,
+            COUNT(DISTINCT text_units.document_id) AS document_frequency
+        FROM tokens
+        JOIN text_units ON text_units.unit_id = tokens.unit_id
+        GROUP BY tokens.normalized, tokens.pos_kh
+        """
+    )
+
+
+def as_text_unit(page):
+    if isinstance(page, TextUnit):
+        return page
+    return make_text_unit(
+        page.path,
+        page.source_type,
+        "Page",
+        page.page,
+        page.text,
+        page=page.page,
+        title=page.title or page.pdf,
+        author=page.author,
+        reference_start=page.reference_start,
+    )
+
+
+def ensure_column(conn, table, column, definition):
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def save_project_db(path, data):
+    with sqlite3.connect(path) as conn:
+        init_project_db(conn)
+        conn.execute("DELETE FROM settings")
+        conn.execute("DELETE FROM pdf_paths")
+        conn.execute("DELETE FROM codes")
+        conn.execute("DELETE FROM bib_entries")
+        conn.execute("DELETE FROM indexed_pages")
+        conn.execute("DELETE FROM document_metadata")
+        conn.execute("DELETE FROM tokens")
+        conn.execute("DELETE FROM token_stats")
+        conn.execute("DELETE FROM text_units")
+        conn.execute("DELETE FROM documents")
+
+        settings = {
+            "version": "1",
+            "tokenizer_engine": data.get("tokenizer_engine", "fugashi"),
+            "search_term": data.get("search_term", ""),
+            "context_chars": str(data.get("context_chars", 60)),
+            "kwic_mode": data.get("kwic_mode", "Literal"),
+            "context_mode": data.get("context_mode", "Characters"),
+            "analysis_unit": data.get("analysis_unit", "Page"),
+            "kwic_target": data.get("kwic_target", "raw text"),
+            "kwic_match_mode": data.get("kwic_match_mode", "literal"),
+            "kwic_sort": data.get("kwic_sort", "document order"),
+            "kwic_pos_filter_json": json_dumps(data.get("kwic_pos_filter", POS_CATEGORIES)),
+            "exclude_references": "1" if data.get("exclude_references") else "0",
+            "analysis_level": data.get("analysis_level", "Corpus"),
+            "top_terms": str(data.get("top_terms", 50)),
+            "min_jaccard": str(data.get("min_jaccard", 0.05)),
+            "cooc_metric": data.get("cooc_metric", "Jaccard"),
+            "cooc_unit": data.get("cooc_unit", "Page"),
+            "cooc_window": str(data.get("cooc_window", 100)),
+            "min_cooc": str(data.get("min_cooc", 2)),
+            "min_term_count": str(data.get("min_term_count", 2)),
+            "max_term_percent": str(data.get("max_term_percent", 80.0)),
+            "top_edges": str(data.get("top_edges", 120)),
+            "cooc_pos_filter_json": json_dumps(data.get("cooc_pos_filter", DEFAULT_COOCCURRENCE_POS)),
+            "termfreq_pos_filter_json": json_dumps(data.get("termfreq_pos_filter", DEFAULT_TERM_FREQUENCY_POS)),
+            "frequency_mode": data.get("frequency_mode", "Term frequency"),
+            "codebook_path": data.get("codebook_path", ""),
+            "bibtex_path": data.get("bibtex_path", ""),
+            "selected_code": data.get("selected_code", ""),
+            "join_rules_path": data.get("join_rules_path", ""),
+            "exclude_words_path": data.get("exclude_words_path", ""),
+            "variant_dictionary_path": data.get("variant_dictionary_path", ""),
+            "variant_dictionary_json": json_dumps(data.get("variant_dictionary", {})),
+            "txt_parse_settings_json": json_dumps(data.get("txt_parse_settings", {})),
+            "join_rules_json": json_dumps(data.get("join_rules", [])),
+            "exclude_words_json": json_dumps(normalize_wordlist(data.get("exclude_words", []))),
+        }
+        conn.executemany("INSERT INTO settings(key, value) VALUES (?, ?)", settings.items())
+        conn.executemany(
+            "INSERT INTO pdf_paths(path, sort_order) VALUES (?, ?)",
+            [(path_value, index) for index, path_value in enumerate(data.get("pdf_paths", []))],
+        )
+
+        code_rows = []
+        for code_name, terms in data.get("codes", {}).items():
+            for index, term in enumerate(terms):
+                code_rows.append((code_name, term, index))
+        conn.executemany("INSERT INTO codes(name, term, sort_order) VALUES (?, ?, ?)", code_rows)
+        bib_rows = [
+            (entry.key, entry.title, entry.author, entry.year, entry.source, json_dumps(entry.fields or {}))
+            for entry in data.get("bib_entries", [])
+        ]
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO bib_entries(key, title, author, year, source, fields_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            bib_rows,
+        )
+        pages = [as_text_unit(page) for page in data.get("pages", [])]
+        page_rows = [
+            (
+                str(page.path.resolve()),
+                page.pdf,
+                page.page or page.unit_index,
+                page.text,
+                page.reference_start,
+                json_dumps(page.tokens) if page.tokens is not None else "",
+                page.title,
+                page.author,
+                page.source_type,
+            )
+            for page in pages
+        ]
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO indexed_pages(path, display_name, page, text, reference_start, tokens_json, title, author, source_type)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            page_rows,
+        )
+        metadata_rows = [
+            (path_value, values.get("title", ""), values.get("author", ""))
+            for path_value, values in data.get("metadata", {}).items()
+        ]
+        conn.executemany(
+            "INSERT OR REPLACE INTO document_metadata(path, title, author) VALUES (?, ?, ?)",
+            metadata_rows,
+        )
+        document_rows = {}
+        text_unit_rows = []
+        token_rows = []
+        for page in pages:
+            document_rows[page.document_id] = (
+                page.document_id,
+                str(page.path.resolve()),
+                page.source_name,
+                page.source_type,
+                result_document_title(page),
+                result_document_author(page),
+                getattr(page, "document_date", ""),
+            )
+            text_unit_rows.append(
+                (
+                    page.unit_id,
+                    page.document_id,
+                    str(page.path.resolve()),
+                    page.source_name,
+                    page.source_type,
+                    page.document_title,
+                    page.document_author,
+                    getattr(page, "document_date", ""),
+                    page.unit_type,
+                    page.unit_index,
+                    page.page,
+                    page.char_start,
+                    page.char_end,
+                    page.h1,
+                    page.h2,
+                    page.h3,
+                    page.h4,
+                    page.h5,
+                    page.text,
+                    page.reference_start,
+                )
+            )
+            records = getattr(page, "_token_records", None)
+            if records is not None:
+                for position, record in enumerate(records):
+                    token_rows.append(
+                        (
+                            page.unit_id,
+                            position,
+                            record["surface"],
+                            record["lemma"],
+                            record["normalized"],
+                            record["pos_raw"],
+                            record["pos_kh"],
+                            record["conj_type"],
+                            record["conj_form"],
+                        )
+                    )
+            elif page.token_pos is not None:
+                for position, (surface, pos) in enumerate(page.token_pos):
+                    token_rows.append((page.unit_id, position, surface, surface, surface, pos, pos, "", ""))
+
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO documents(document_id, source_path, source_name, source_type, title, author, document_date)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            list(document_rows.values()),
+        )
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO text_units(
+                unit_id, document_id, source_path, source_name, source_type, document_title, document_author, document_date,
+                unit_type, unit_index, page, char_start, char_end, h1, h2, h3, h4, h5, text, reference_start
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            text_unit_rows,
+        )
+        conn.executemany(
+            """
+            INSERT INTO tokens(unit_id, position, surface, lemma, normalized, pos_raw, pos_kh, conj_type, conj_form)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            token_rows,
+        )
+        rebuild_token_stats(conn)
+
+
+def load_project_db(path):
+    with sqlite3.connect(path) as conn:
+        init_project_db(conn)
+        settings = dict(conn.execute("SELECT key, value FROM settings"))
+        pdf_paths = [
+            row[0]
+            for row in conn.execute("SELECT path FROM pdf_paths ORDER BY sort_order, id")
+        ]
+        codes = defaultdict(list)
+        for name, term in conn.execute("SELECT name, term FROM codes ORDER BY name, sort_order"):
+            codes[name].append(term)
+        bib_entries = [
+            BibEntry(
+                key=key,
+                title=title,
+                year=year,
+                author=author,
+                source=source,
+                fields=json_loads(fields_json),
+            )
+            for key, title, author, year, source, fields_json in conn.execute(
+                "SELECT key, title, author, year, source, fields_json FROM bib_entries ORDER BY key"
+            )
+        ]
+        page_rows = list(
+            conn.execute(
+                """
+                SELECT path, display_name, page, text, reference_start, tokens_json, title, author, source_type
+                FROM indexed_pages
+                ORDER BY path, page
+                """
+            )
+        )
+        text_unit_rows = list(
+            conn.execute(
+                """
+                SELECT unit_id, document_id, source_path, source_name, source_type, document_title, document_author, document_date,
+                       unit_type, unit_index, page, char_start, char_end, h1, h2, h3, h4, h5, text, reference_start
+                FROM text_units
+                ORDER BY source_path, unit_index
+                """
+            )
+        )
+        token_rows = defaultdict(list)
+        for row in conn.execute(
+            """
+            SELECT unit_id, surface, lemma, normalized, pos_raw, pos_kh, conj_type, conj_form
+            FROM tokens ORDER BY unit_id, position
+            """
+        ):
+            unit_id, surface, lemma, normalized, pos_raw, pos_kh, conj_type, conj_form = row
+            token_rows[unit_id].append(
+                {
+                    "surface": surface,
+                    "lemma": lemma,
+                    "normalized": normalized,
+                    "pos_raw": pos_raw,
+                    "pos_kh": pos_kh,
+                    "conj_type": conj_type,
+                    "conj_form": conj_form,
+                }
+            )
+        metadata = {
+            path: {"title": title, "author": author}
+            for path, title, author in conn.execute("SELECT path, title, author FROM document_metadata")
+        }
+
+    pages = [
+        TextUnit(
+            unit_id=unit_id,
+            document_id=document_id,
+            source_path=Path(source_path),
+            source_name=source_name,
+            source_type=source_type,
+            document_title=document_title,
+            document_author=document_author,
+            document_date=document_date,
+            unit_type=unit_type,
+            unit_index=unit_index,
+            page=page,
+            char_start=char_start,
+            char_end=char_end,
+            h1=h1,
+            h2=h2,
+            h3=h3,
+            h4=h4,
+            h5=h5,
+            text=text,
+            reference_start=reference_start,
+            tokens=[record["normalized"] for record in token_rows[unit_id]] if token_rows.get(unit_id) else None,
+            token_pos=[(record["normalized"], record["pos_kh"]) for record in token_rows[unit_id]]
+            if token_rows.get(unit_id)
+            else None,
+        )
+        for (
+            unit_id,
+            document_id,
+            source_path,
+            source_name,
+            source_type,
+            document_title,
+            document_author,
+            document_date,
+            unit_type,
+            unit_index,
+            page,
+            char_start,
+            char_end,
+            h1,
+            h2,
+            h3,
+            h4,
+            h5,
+            text,
+            reference_start,
+        ) in text_unit_rows
+    ]
+    for page in pages:
+        records = token_rows.get(page.unit_id)
+        if records:
+            page._token_records = records
+
+    return {
+        "pdf_paths": pdf_paths,
+        "tokenizer_engine": settings.get("tokenizer_engine", "fugashi"),
+        "search_term": settings.get("search_term", ""),
+        "context_chars": int(settings.get("context_chars", 60)),
+        "kwic_mode": settings.get("kwic_mode", "Literal"),
+        "context_mode": settings.get("context_mode", "Characters"),
+        "analysis_unit": settings.get("analysis_unit", "Page"),
+        "kwic_target": settings.get("kwic_target", "raw text"),
+        "kwic_match_mode": settings.get("kwic_match_mode", "literal"),
+        "kwic_sort": settings.get("kwic_sort", "document order"),
+        "kwic_pos_filter": json_loads(settings.get("kwic_pos_filter_json", json_dumps(POS_CATEGORIES))),
+        "exclude_references": settings.get("exclude_references", "0") == "1",
+        "analysis_level": settings.get("analysis_level", "Corpus"),
+        "top_terms": int(settings.get("top_terms", 50)),
+        "min_jaccard": float(settings.get("min_jaccard", 0.05)),
+        "cooc_metric": settings.get("cooc_metric", "Jaccard"),
+        "cooc_unit": settings.get("cooc_unit", "Page"),
+        "cooc_window": int(settings.get("cooc_window", 100)),
+        "min_cooc": int(settings.get("min_cooc", 2)),
+        "min_term_count": int(settings.get("min_term_count", 2)),
+        "max_term_percent": float(settings.get("max_term_percent", 80.0)),
+        "top_edges": int(settings.get("top_edges", 120)),
+        "cooc_pos_filter": json_loads(settings.get("cooc_pos_filter_json", json_dumps(DEFAULT_COOCCURRENCE_POS))),
+        "termfreq_pos_filter": json_loads(
+            settings.get("termfreq_pos_filter_json", json_dumps(DEFAULT_TERM_FREQUENCY_POS))
+        ),
+        "frequency_mode": settings.get("frequency_mode", "Term frequency"),
+        "codebook_path": settings.get("codebook_path", ""),
+        "bibtex_path": settings.get("bibtex_path", ""),
+        "selected_code": settings.get("selected_code", ""),
+        "join_rules_path": settings.get("join_rules_path", ""),
+        "exclude_words_path": settings.get("exclude_words_path", ""),
+        "variant_dictionary_path": settings.get("variant_dictionary_path", ""),
+        "variant_dictionary": json_loads(settings.get("variant_dictionary_json", "{}")),
+        "txt_parse_settings": json_loads(settings.get("txt_parse_settings_json", "{}")),
+        "join_rules": normalize_join_rules(json_loads(settings.get("join_rules_json", "[]"))),
+        "exclude_words": normalize_wordlist(json_loads(settings.get("exclude_words_json", "[]"))),
+        "codes": dict(codes),
+        "bib_entries": bib_entries,
+        "metadata": metadata,
+        "pages": pages
+        or [
+            as_text_unit(
+                PageText(
+                    path=Path(path),
+                    pdf=display_name,
+                    page=page,
+                    text=text,
+                    reference_start=reference_start,
+                    tokens=json_loads(tokens_json) if tokens_json else None,
+                    title=title,
+                    author=author,
+                    source_type=source_type,
+                )
+            )
+            for path, display_name, page, text, reference_start, tokens_json, title, author, source_type in page_rows
+        ],
+    }
+
+
+class KWICApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("QWIK")
+        self.geometry("1750x720")
+
+        self.pdf_paths = []
+        self.pages = []
+        self.results = []
+        self.tree_result_indexes = {}
+        self.events = queue.Queue()
+        self.project_path = None
+        self.codebook_path = None
+        self.codes = {}
+        self.bibtex_path = None
+        self.bib_entries = []
+        self.bib_matches = {}
+        self.metadata_overrides = {}
+        self.variant_dictionary_path = None
+        self.variant_dictionary = {}
+        self.txt_parse_settings = {}
+        self.txt_parse_settings = {}
+        self.join_rules_path = None
+        self.exclude_words_path = None
+        self.join_rules = []
+        self.exclude_words = normalize_wordlist([])
+        self.indexing = False
+        self.searching = False
+        self.results_page = 0
+        self.results_page_size = 100
+        self.results_has_more = False
+        self.current_search = None
+        self.tokenizer_engine_var = tk.StringVar(value="fugashi")
+        self.kwic_mode_var = tk.StringVar(value="Literal")
+        self.context_mode_var = tk.StringVar(value="Characters")
+        self.analysis_unit_var = tk.StringVar(value="Page")
+        self.kwic_target_var = tk.StringVar(value="raw text")
+        self.kwic_match_mode_var = tk.StringVar(value="literal")
+        self.kwic_sort_var = tk.StringVar(value="document order")
+        self.kwic_pos_filter = list(POS_CATEGORIES)
+
+        self._build_ui()
+        self.after(100, self._process_events)
+
+    def _build_ui(self):
+        notebook = ttk.Notebook(self)
+        notebook.pack(fill=tk.BOTH, expand=True)
+
+        prep_tab = ttk.Frame(notebook)
+        analysis_tab = ttk.Frame(notebook)
+        notebook.add(prep_tab, text="File Prep & Metadata")
+        notebook.add(analysis_tab, text="Analysis")
+
+        top = ttk.Frame(prep_tab, padding=10)
+        top.pack(fill=tk.X)
+
+        ttk.Button(top, text="New Project", command=self.new_project).pack(side=tk.LEFT)
+        ttk.Button(top, text="Open Project", command=self.open_project).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(top, text="Save Project", command=self.save_project).pack(side=tk.LEFT, padx=(6, 12))
+
+        ttk.Button(top, text="Add PDFs", command=self.add_pdfs).pack(side=tk.LEFT)
+        ttk.Button(top, text="Add TXT", command=self.add_txt_corpus).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(top, text="Add Folder", command=self.add_folder).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(top, text="Clear", command=self.clear_index).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(top, text="Index Sources", command=self.index_pdfs).pack(side=tk.LEFT, padx=(6, 12))
+
+        ttk.Label(top, text="Tokenizer").pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            top,
+            text="fugashi",
+            value="fugashi",
+            variable=self.tokenizer_engine_var,
+            command=self.set_tokenizer_from_ui,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Radiobutton(
+            top,
+            text="esupar",
+            value="esupar",
+            variable=self.tokenizer_engine_var,
+            command=self.set_tokenizer_from_ui,
+        ).pack(side=tk.LEFT, padx=(6, 12))
+
+        prep_actions = ttk.Frame(prep_tab, padding=(10, 0, 10, 8))
+        prep_actions.pack(fill=tk.X)
+        ttk.Button(prep_actions, text="Load BibTeX", command=self.load_bibtex).pack(side=tk.LEFT)
+        ttk.Button(prep_actions, text="Metadata", command=self.open_metadata_manager).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(prep_actions, text="Crossref", command=self.show_crossref).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(prep_actions, text="Load Join Words", command=self.load_join_words).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(prep_actions, text="Run Pre-Processing", command=self.run_preprocessing).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(prep_actions, text="Find Compounds", command=self.show_compound_candidates).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(prep_actions, text="Load Exclude Words", command=self.load_exclude_words).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(prep_actions, text="Load Variants", command=self.load_variants).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(prep_actions, text="Search Words", command=self.show_vocabulary_search).pack(side=tk.LEFT, padx=(6, 0))
+        self.bib_status_var = tk.StringVar(value="No BibTeX loaded.")
+        ttk.Label(prep_actions, textvariable=self.bib_status_var).pack(side=tk.LEFT, padx=(10, 0))
+
+        source_frame = ttk.Frame(prep_tab, padding=(10, 0, 10, 10))
+        source_frame.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(source_frame, text="Sources").grid(row=0, column=0, sticky=tk.W)
+        source_columns = ("filename", "date", "title", "author", "type", "units", "body", "path")
+        self.source_tree = ttk.Treeview(source_frame, columns=source_columns, show="headings", height=12)
+        self.source_tree.heading("filename", text="Filename")
+        self.source_tree.heading("date", text="Date")
+        self.source_tree.heading("title", text="Title")
+        self.source_tree.heading("author", text="Author")
+        self.source_tree.heading("type", text="Type")
+        self.source_tree.heading("units", text="Units")
+        self.source_tree.heading("body", text="Body")
+        self.source_tree.heading("path", text="Path")
+        self.source_tree.column("filename", width=180, anchor=tk.W)
+        self.source_tree.column("date", width=90, anchor=tk.W)
+        self.source_tree.column("title", width=380, anchor=tk.W)
+        self.source_tree.column("author", width=170, anchor=tk.W)
+        self.source_tree.column("type", width=70, anchor=tk.CENTER)
+        self.source_tree.column("units", width=70, anchor=tk.E)
+        self.source_tree.column("body", width=420, anchor=tk.W)
+        self.source_tree.column("path", width=520, anchor=tk.W)
+        source_y = ttk.Scrollbar(source_frame, orient=tk.VERTICAL, command=self.source_tree.yview)
+        source_x = ttk.Scrollbar(source_frame, orient=tk.HORIZONTAL, command=self.source_tree.xview)
+        self.source_tree.configure(yscrollcommand=source_y.set, xscrollcommand=source_x.set)
+        self.source_tree.grid(row=1, column=0, sticky="nsew")
+        source_y.grid(row=1, column=1, sticky="ns")
+        source_x.grid(row=2, column=0, sticky="ew")
+        source_frame.rowconfigure(1, weight=1)
+        source_frame.columnconfigure(0, weight=1)
+        self.source_item_paths = {}
+        self.source_item_documents = {}
+
+        search_bar = ttk.Frame(analysis_tab, padding=10)
+        search_bar.pack(fill=tk.X)
+
+        ttk.Label(search_bar, text="Search").pack(side=tk.LEFT)
+        self.term_var = tk.StringVar()
+        term_entry = ttk.Entry(search_bar, textvariable=self.term_var, width=28)
+        term_entry.pack(side=tk.LEFT, padx=(6, 6))
+        term_entry.bind("<Return>", lambda _event: self.run_search())
+
+        ttk.Label(search_bar, text="Context").pack(side=tk.LEFT)
+        self.context_var = tk.IntVar(value=60)
+        ttk.Spinbox(search_bar, from_=20, to=300, increment=10, textvariable=self.context_var, width=5).pack(
+            side=tk.LEFT, padx=(6, 6)
+        )
+
+        ttk.Button(search_bar, text="KWIC", command=self.run_search).pack(side=tk.LEFT)
+        ttk.Button(search_bar, text="KWIC Settings", command=self.show_kwic_settings).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(search_bar, text="Export CSV", command=self.export_csv).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Label(search_bar, text="Mode").pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Combobox(
+            search_bar,
+            textvariable=self.kwic_mode_var,
+            values=["Literal", "Regex", "Normalized", "Lemma"],
+            state="readonly",
+            width=10,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Label(search_bar, text="Context").pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Combobox(
+            search_bar,
+            textvariable=self.context_mode_var,
+            values=["Characters", "Tokens", "Sentence"],
+            state="readonly",
+            width=10,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Label(search_bar, text="Unit").pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Combobox(
+            search_bar,
+            textvariable=self.analysis_unit_var,
+            values=ANALYSIS_UNIT_TYPES,
+            state="readonly",
+            width=10,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+        self.exclude_references_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(search_bar, text="Exclude references", variable=self.exclude_references_var).pack(
+            side=tk.LEFT, padx=(10, 0)
+        )
+
+        coding = ttk.Frame(analysis_tab, padding=(10, 0, 10, 8))
+        coding.pack(fill=tk.X)
+
+        ttk.Button(coding, text="Load Codes", command=self.load_codes).pack(side=tk.LEFT)
+        ttk.Label(coding, text="Code").pack(side=tk.LEFT, padx=(10, 0))
+        self.code_var = tk.StringVar()
+        self.code_combo = ttk.Combobox(coding, textvariable=self.code_var, values=[], state="readonly", width=28)
+        self.code_combo.pack(side=tk.LEFT, padx=(6, 6))
+        ttk.Button(coding, text="Code KWIC", command=self.run_code_search).pack(side=tk.LEFT)
+        ttk.Button(coding, text="Code Frequency", command=self.show_code_frequency).pack(side=tk.LEFT, padx=(6, 0))
+        self.code_status_var = tk.StringVar(value="No codebook loaded.")
+        ttk.Label(coding, textvariable=self.code_status_var).pack(side=tk.LEFT, padx=(10, 0))
+
+        explore = ttk.Frame(analysis_tab, padding=(10, 0, 10, 8))
+        explore.pack(fill=tk.X)
+
+        ttk.Label(explore, text="Analyze").pack(side=tk.LEFT)
+        self.analysis_level_var = tk.StringVar(value="Corpus")
+        ttk.Combobox(
+            explore,
+            textvariable=self.analysis_level_var,
+            values=["Corpus", "Selected document"],
+            state="readonly",
+            width=18,
+        ).pack(side=tk.LEFT, padx=(6, 10))
+
+        ttk.Label(explore, text="Top terms").pack(side=tk.LEFT)
+        self.top_terms_var = tk.IntVar(value=50)
+        ttk.Spinbox(explore, from_=10, to=300, increment=10, textvariable=self.top_terms_var, width=5).pack(
+            side=tk.LEFT, padx=(6, 10)
+        )
+
+        self.min_jaccard_var = tk.DoubleVar(value=0.05)
+        self.cooc_metric_var = tk.StringVar(value="Jaccard")
+        self.cooc_unit_var = tk.StringVar(value="Page")
+        self.cooc_window_var = tk.IntVar(value=100)
+        self.min_cooc_var = tk.IntVar(value=2)
+        self.min_term_count_var = tk.IntVar(value=2)
+        self.max_term_percent_var = tk.DoubleVar(value=80.0)
+        self.top_edges_var = tk.IntVar(value=120)
+        self.cooc_pos_filter = list(DEFAULT_COOCCURRENCE_POS)
+        self.termfreq_pos_filter = list(DEFAULT_TERM_FREQUENCY_POS)
+        self.frequency_mode_var = tk.StringVar(value="Term frequency")
+
+        ttk.Button(explore, text="Term Frequency", command=self.show_term_frequency).pack(side=tk.LEFT)
+        ttk.Button(explore, text="Analysis Dashboard", command=self.show_analysis_dashboard).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(explore, text="Collocates", command=self.show_collocates).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(explore, text="Subcorpus Keywords", command=self.show_subcorpus_keywords).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(explore, text="Co-occurrence Network", command=self.show_cooccurrence_network).pack(
+            side=tk.LEFT, padx=(6, 0)
+        )
+
+        results_nav = ttk.Frame(analysis_tab, padding=(10, 0, 10, 6))
+        results_nav.pack(fill=tk.X)
+        ttk.Button(results_nav, text="Previous 100", command=self.previous_results_page).pack(side=tk.LEFT)
+        ttk.Button(results_nav, text="Next 100", command=self.next_results_page).pack(side=tk.LEFT, padx=(6, 0))
+        self.results_page_var = tk.StringVar(value="No KWIC results.")
+        ttk.Label(results_nav, textvariable=self.results_page_var).pack(side=tk.LEFT, padx=(10, 0))
+        self.busy = ttk.Progressbar(results_nav, mode="indeterminate", length=160)
+        self.busy.pack(side=tk.RIGHT)
+
+        self.status_var = tk.StringVar(value="Add PDFs, TXT corpus files, or a folder, then index.")
+        ttk.Label(analysis_tab, textvariable=self.status_var, padding=(10, 0)).pack(fill=tk.X)
+
+        main = ttk.PanedWindow(analysis_tab, orient=tk.HORIZONTAL)
+        main.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        right_frame = ttk.Frame(main)
+        main.add(right_frame, weight=1)
+
+        columns = ("code", "title", "author", "page", "left", "keyword", "right")
+        self.tree = ttk.Treeview(right_frame, columns=columns, show="headings")
+        self.tree.heading("code", text="Code")
+        self.tree.heading("title", text="Title")
+        self.tree.heading("author", text="Author")
+        self.tree.heading("page", text="Page")
+        self.tree.heading("left", text="Left context")
+        self.tree.heading("keyword", text="Keyword")
+        self.tree.heading("right", text="Right context")
+        self.tree.column("code", width=150, anchor=tk.W)
+        self.tree.column("title", width=260, anchor=tk.W)
+        self.tree.column("author", width=180, anchor=tk.W)
+        self.tree.column("page", width=60, anchor=tk.CENTER)
+        self.tree.column("left", width=380, anchor=tk.E)
+        self.tree.column("keyword", width=120, anchor=tk.CENTER)
+        self.tree.column("right", width=380, anchor=tk.W)
+        self.configure_result_columns(show_code=False)
+
+        y_scroll = ttk.Scrollbar(right_frame, orient=tk.VERTICAL, command=self.tree.yview)
+        x_scroll = ttk.Scrollbar(right_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+        self.tree.bind("<Double-1>", self.open_selected_pdf)
+        self.tree.bind("<Button-2>", self.show_result_context_menu)
+        self.tree.bind("<Button-3>", self.show_result_context_menu)
+        self.context_cell_value = ""
+        self.result_menu = tk.Menu(self, tearoff=False)
+        self.result_menu.add_command(label="Copy Cell", command=self.copy_context_cell)
+        self.result_menu.add_command(label="Copy Title", command=lambda: self.copy_context_field("title"))
+        self.result_menu.add_command(label="Copy Author", command=lambda: self.copy_context_field("author"))
+        self.result_menu.add_command(label="Copy Filename", command=lambda: self.copy_context_field("filename"))
+        self.result_menu.add_separator()
+        self.result_menu.add_command(label="Open in PDF viewer", command=self.open_selected_in_system_pdf_viewer)
+
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        right_frame.rowconfigure(0, weight=1)
+        right_frame.columnconfigure(0, weight=1)
+
+    def new_project(self):
+        self.pdf_paths = []
+        self.pages = []
+        self.results = []
+        self.project_path = None
+        self.codebook_path = None
+        self.codes = {}
+        self.bibtex_path = None
+        self.bib_entries = []
+        self.bib_matches = {}
+        self.metadata_overrides = {}
+        self.variant_dictionary_path = None
+        self.variant_dictionary = {}
+        self.join_rules_path = None
+        self.exclude_words_path = None
+        self.join_rules = []
+        self.exclude_words = normalize_wordlist([])
+        self.tokenizer_engine_var.set("fugashi")
+        set_tokenizer_engine("fugashi")
+        self.results_page = 0
+        self.results_has_more = False
+        self.current_search = None
+        self.results_has_more = False
+        self.current_search = None
+        self.term_var.set("")
+        self.kwic_mode_var.set("Literal")
+        self.context_mode_var.set("Characters")
+        self.analysis_unit_var.set("Page")
+        self.kwic_target_var.set("raw text")
+        self.kwic_match_mode_var.set("literal")
+        self.kwic_sort_var.set("document order")
+        self.kwic_pos_filter = list(POS_CATEGORIES)
+        self.context_var.set(60)
+        self.exclude_references_var.set(False)
+        self.analysis_level_var.set("Corpus")
+        self.top_terms_var.set(50)
+        self.min_jaccard_var.set(0.05)
+        self.cooc_metric_var.set("Jaccard")
+        self.cooc_unit_var.set("Page")
+        self.cooc_window_var.set(100)
+        self.min_cooc_var.set(2)
+        self.min_term_count_var.set(2)
+        self.max_term_percent_var.set(80.0)
+        self.top_edges_var.set(120)
+        self.cooc_pos_filter = list(DEFAULT_COOCCURRENCE_POS)
+        self.termfreq_pos_filter = list(DEFAULT_TERM_FREQUENCY_POS)
+        self.frequency_mode_var.set("Term frequency")
+        self.code_var.set("")
+        self.code_combo.configure(values=[])
+        self.code_status_var.set("No codebook loaded.")
+        self.bib_status_var.set("No BibTeX loaded.")
+        self.results_page_var.set("No KWIC results.")
+        self.refresh_source_view()
+        self._clear_results()
+        self.status_var.set("New project.")
+
+    def open_project(self):
+        project_file = filedialog.askopenfilename(
+            title="Open KWIC project",
+        )
+        if not project_file:
+            return
+
+        try:
+            data = load_project_db(project_file)
+        except Exception as exc:
+            messagebox.showerror("Open project failed", str(exc))
+            return
+
+        missing = []
+        paths = []
+        for raw_path in data.get("pdf_paths", []):
+            path = Path(raw_path)
+            if path.is_file():
+                paths.append(path)
+            else:
+                missing.append(str(path))
+
+        self.pdf_paths = []
+        self.pages = data.get("pages", [])
+        self.results = []
+        self.project_path = Path(project_file)
+        self.term_var.set(data.get("search_term", ""))
+        self.context_var.set(int(data.get("context_chars", 60)))
+        self.kwic_mode_var.set(data.get("kwic_mode", "Literal"))
+        self.context_mode_var.set(data.get("context_mode", "Characters"))
+        self.analysis_unit_var.set(data.get("analysis_unit", "Page"))
+        self.kwic_target_var.set(data.get("kwic_target", "raw text"))
+        self.kwic_match_mode_var.set(data.get("kwic_match_mode", "literal"))
+        self.kwic_sort_var.set(data.get("kwic_sort", "document order"))
+        self.kwic_pos_filter = [pos for pos in data.get("kwic_pos_filter", POS_CATEGORIES) if pos in POS_CATEGORIES] or list(POS_CATEGORIES)
+        self.tokenizer_engine_var.set(data.get("tokenizer_engine", "fugashi"))
+        set_tokenizer_engine(self.tokenizer_engine_var.get())
+        self.exclude_references_var.set(bool(data.get("exclude_references", False)))
+        self.analysis_level_var.set(data.get("analysis_level", "Corpus"))
+        self.top_terms_var.set(int(data.get("top_terms", 50)))
+        self.min_jaccard_var.set(float(data.get("min_jaccard", 0.05)))
+        self.cooc_metric_var.set(data.get("cooc_metric", "Jaccard"))
+        self.cooc_unit_var.set(data.get("cooc_unit", "Page"))
+        self.cooc_window_var.set(int(data.get("cooc_window", 100)))
+        self.min_cooc_var.set(int(data.get("min_cooc", 2)))
+        self.min_term_count_var.set(int(data.get("min_term_count", 2)))
+        self.max_term_percent_var.set(float(data.get("max_term_percent", 80.0)))
+        self.top_edges_var.set(int(data.get("top_edges", 120)))
+        self.cooc_pos_filter = [
+            pos for pos in data.get("cooc_pos_filter", DEFAULT_COOCCURRENCE_POS) if pos in POS_CATEGORIES
+        ] or list(DEFAULT_COOCCURRENCE_POS)
+        self.termfreq_pos_filter = [
+            pos for pos in data.get("termfreq_pos_filter", DEFAULT_TERM_FREQUENCY_POS) if pos in POS_CATEGORIES
+        ] or list(DEFAULT_TERM_FREQUENCY_POS)
+        self.frequency_mode_var.set(data.get("frequency_mode", "Term frequency"))
+        self.codebook_path = None
+        self.codes = {}
+        self.bibtex_path = None
+        self.bib_entries = data.get("bib_entries", [])
+        self.bib_matches = {}
+        self.metadata_overrides = data.get("metadata", {})
+        self.variant_dictionary_path = Path(data["variant_dictionary_path"]) if data.get("variant_dictionary_path") else None
+        self.variant_dictionary = data.get("variant_dictionary", {})
+        self.txt_parse_settings = data.get("txt_parse_settings", {})
+        self.join_rules_path = Path(data["join_rules_path"]) if data.get("join_rules_path") else None
+        self.exclude_words_path = Path(data["exclude_words_path"]) if data.get("exclude_words_path") else None
+        self.join_rules = normalize_join_rules(data.get("join_rules", []))
+        self.exclude_words = normalize_wordlist(data.get("exclude_words", []))
+        self.results_page = 0
+        self.results_has_more = False
+        self.current_search = None
+        self.code_var.set("")
+        self.code_combo.configure(values=[])
+        self.code_status_var.set("No codebook loaded.")
+        self.bib_status_var.set(
+            f"{len(self.bib_entries)} BibTeX entries loaded from project DB"
+            if self.bib_entries
+            else "No BibTeX loaded."
+        )
+
+        saved_codes = data.get("codes", {})
+        if saved_codes:
+            self.codes = saved_codes
+            code_names = sorted(saved_codes)
+            self.code_combo.configure(values=code_names)
+            self.code_status_var.set(f"{len(saved_codes)} codes loaded from project DB")
+
+        codebook_path = data.get("codebook_path")
+        if not saved_codes and codebook_path and Path(codebook_path).is_file():
+            self.load_codes_from_path(Path(codebook_path))
+
+        saved_code = data.get("selected_code", "")
+        if saved_code in self.codes:
+            self.code_var.set(saved_code)
+        elif self.codes and not self.code_var.get():
+            self.code_var.set(sorted(self.codes)[0])
+
+        bibtex_path = data.get("bibtex_path")
+        if not self.bib_entries and bibtex_path and Path(bibtex_path).exists():
+            self.load_bibtex_from_path(Path(bibtex_path), show_errors=False)
+
+        self.apply_metadata_overrides()
+        self.refresh_source_view()
+        self._clear_results()
+        self._add_paths(paths)
+
+        status = f"Opened project: {self.project_path.name}. Sources selected: {len(self.pdf_paths)}. Index to search."
+        if missing:
+            status += f" Missing sources: {len(missing)}"
+            messagebox.showwarning("Missing sources", "\n".join(missing[:30]))
+        self.status_var.set(status)
+
+    def save_project(self):
+        if self.project_path is None:
+            project_file = filedialog.asksaveasfilename(
+                title="Save KWIC project",
+            )
+            if not project_file:
+                return
+            self.project_path = Path(project_file)
+            if self.project_path.suffix == "":
+                self.project_path = self.project_path.with_suffix(".kwicdb")
+
+        data = {
+            "version": 1,
+            "pdf_paths": [str(path.resolve()) for path in self.pdf_paths],
+            "tokenizer_engine": self.tokenizer_engine_var.get(),
+            "search_term": self.term_var.get(),
+            "context_chars": int(self.context_var.get()),
+            "kwic_mode": self.kwic_mode_var.get(),
+            "context_mode": self.context_mode_var.get(),
+            "analysis_unit": self.analysis_unit_var.get(),
+            "kwic_target": self.kwic_target_var.get(),
+            "kwic_match_mode": self.kwic_match_mode_var.get(),
+            "kwic_sort": self.kwic_sort_var.get(),
+            "kwic_pos_filter": self.kwic_pos_filter,
+            "exclude_references": bool(self.exclude_references_var.get()),
+            "analysis_level": self.analysis_level_var.get(),
+            "top_terms": int(self.top_terms_var.get()),
+            "min_jaccard": float(self.min_jaccard_var.get()),
+            "cooc_metric": self.cooc_metric_var.get(),
+            "cooc_unit": self.cooc_unit_var.get(),
+            "cooc_window": int(self.cooc_window_var.get()),
+            "min_cooc": int(self.min_cooc_var.get()),
+            "min_term_count": int(self.min_term_count_var.get()),
+            "max_term_percent": float(self.max_term_percent_var.get()),
+            "top_edges": int(self.top_edges_var.get()),
+            "cooc_pos_filter": self.cooc_pos_filter,
+            "termfreq_pos_filter": self.termfreq_pos_filter,
+            "frequency_mode": self.frequency_mode_var.get(),
+            "codebook_path": str(self.codebook_path.resolve()) if self.codebook_path else "",
+            "bibtex_path": str(self.bibtex_path.resolve()) if self.bibtex_path else "",
+            "selected_code": self.code_var.get(),
+            "codes": self.codes,
+            "bib_entries": self.bib_entries,
+            "metadata": self.metadata_overrides,
+            "variant_dictionary_path": str(self.variant_dictionary_path.resolve()) if self.variant_dictionary_path else "",
+            "variant_dictionary": self.variant_dictionary,
+            "txt_parse_settings": self.txt_parse_settings,
+            "pages": self.pages,
+            "join_rules_path": str(self.join_rules_path.resolve()) if self.join_rules_path else "",
+            "exclude_words_path": str(self.exclude_words_path.resolve()) if self.exclude_words_path else "",
+            "join_rules": self.join_rules,
+            "exclude_words": self.exclude_words,
+        }
+
+        try:
+            save_project_db(self.project_path, data)
+        except Exception as exc:
+            messagebox.showerror("Save project failed", str(exc))
+            return
+
+        self.status_var.set(f"Saved project: {self.project_path}")
+
+    def add_pdfs(self):
+        files = filedialog.askopenfilenames(
+            title="Select PDF files",
+        )
+        self._add_paths(Path(file) for file in files)
+
+    def add_txt_corpus(self):
+        files = filedialog.askopenfilenames(
+            title="Select XML-like TXT corpus files",
+        )
+        paths = [Path(file) for file in files]
+        if paths:
+            TXTImportSettingsWindow(self, paths)
+
+    def add_folder(self):
+        folder = filedialog.askdirectory(title="Select folder containing PDFs or TXT corpora")
+        if folder:
+            paths = []
+            seen = set()
+            for path in Path(folder).rglob("*"):
+                if not path.is_file() or path.suffix.casefold() not in {".pdf", ".txt"}:
+                    continue
+                resolved = str(path.resolve()).casefold()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    paths.append(path)
+            self._add_paths(sorted(paths, key=lambda path: str(path).casefold()))
+
+    def add_txt_paths_with_settings(self, paths, settings):
+        normalized = normalize_txt_parse_settings(settings)
+        for path in paths:
+            self.txt_parse_settings[str(Path(path).resolve())] = normalized
+        self._add_paths(paths)
+
+    def _add_paths(self, paths):
+        existing = {str(path.resolve()).casefold() for path in self.pdf_paths}
+        added = 0
+
+        for path in paths:
+            path = Path(path)
+            if path.suffix.casefold() not in {".pdf", ".txt"} or not path.is_file():
+                continue
+            resolved = path.resolve()
+            resolved_key = str(resolved).casefold()
+            if resolved_key in existing:
+                continue
+            self.pdf_paths.append(path)
+            existing.add(resolved_key)
+            added += 1
+
+        self.refresh_source_view()
+        self.status_var.set(f"Sources selected: {len(self.pdf_paths)} ({added} added)")
+
+    def refresh_source_view(self):
+        if not hasattr(self, "source_tree"):
+            return
+        selected_path = self.selected_pdf_path()
+        selected_document_id = self.selected_document_id()
+        for item in self.source_tree.get_children():
+            self.source_tree.delete(item)
+        self.source_item_paths = {}
+        self.source_item_documents = {}
+        for index, row in enumerate(self.document_metadata_rows()):
+            item_id = str(index)
+            self.source_item_paths[item_id] = row["path"]
+            self.source_item_documents[item_id] = row["document_id"]
+            self.source_tree.insert(
+                "",
+                tk.END,
+                iid=item_id,
+                values=(
+                    row["filename"],
+                    row["date"],
+                    row["title"],
+                    row["author"],
+                    row["source_type"],
+                    row["pages"],
+                    row["body_preview"],
+                    row["path"],
+                ),
+            )
+            if selected_document_id and row["document_id"] == selected_document_id:
+                self.source_tree.selection_set(item_id)
+                self.source_tree.focus(item_id)
+            elif not selected_document_id and selected_path is not None and row["path"] == str(selected_path.resolve()):
+                self.source_tree.selection_set(item_id)
+                self.source_tree.focus(item_id)
+
+    def start_busy(self):
+        self.busy.start(12)
+
+    def stop_busy(self):
+        self.busy.stop()
+
+    def configure_result_columns(self, show_code=False):
+        display_columns = ("title", "author", "page", "left", "keyword", "right")
+        if show_code:
+            display_columns = ("code",) + display_columns
+        self.tree.configure(displaycolumns=display_columns)
+
+    def set_tokenizer_from_ui(self):
+        set_tokenizer_engine(self.tokenizer_engine_var.get())
+        for page in self.pages:
+            page.tokens = None
+            page.token_pos = None
+            if hasattr(page, "_token_records"):
+                delattr(page, "_token_records")
+        self.status_var.set(f"Tokenizer set to {self.tokenizer_engine_var.get()}.")
+
+    def run_preprocessing(self):
+        if not self.pages:
+            messagebox.showwarning("Not indexed", "Index sources before pre-processing.")
+            return
+        try:
+            require_tokenizer(self)
+        except RuntimeError:
+            return
+        self.start_busy()
+        self.status_var.set("Pre-processing text units...")
+        threading.Thread(target=self._preprocess_worker, daemon=True).start()
+
+    def _preprocess_worker(self):
+        try:
+            total_tokens = 0
+            for index, page in enumerate(self.pages, start=1):
+                records = tokenize_text_records(page.text)
+                page._token_records = records
+                page.token_pos = [(record["normalized"], record["pos_kh"]) for record in records]
+                page.tokens = [record["normalized"] for record in records]
+                total_tokens += len(records)
+                if index % 25 == 0:
+                    self.events.put(("status", f"Pre-processed {index}/{len(self.pages)} text units..."))
+            self.events.put(("preprocessed", total_tokens, None))
+        except Exception as exc:
+            self.events.put(("preprocessed", 0, exc))
+
+    def clear_index(self):
+        self.pdf_paths = []
+        self.pages = []
+        self.results = []
+        self.results_page = 0
+        self.results_has_more = False
+        self.current_search = None
+        self.refresh_source_view()
+        self._clear_results()
+        self.status_var.set("Cleared.")
+
+    def index_pdfs(self):
+        if self.indexing:
+            messagebox.showinfo("Indexing", "Indexing is already running.")
+            return
+        if not self.pdf_paths:
+            messagebox.showwarning("No sources", "Add PDF files, TXT corpus files, or a folder first.")
+            return
+
+        self.indexing = True
+        self.start_busy()
+        self.status_var.set("Indexing sources...")
+        thread = threading.Thread(target=self._index_worker, daemon=True)
+        thread.start()
+
+    def _index_worker(self):
+        pages = []
+        errors = []
+
+        worker_count = min(4, len(self.pdf_paths))
+        futures = {}
+
+        try:
+            with ProcessPoolExecutor(max_workers=worker_count) as executor:
+                for path in self.pdf_paths:
+                    if path.suffix.casefold() == ".txt":
+                        settings = self.txt_parse_settings.get(str(path.resolve()), DEFAULT_TXT_PARSE_SETTINGS)
+                        future = executor.submit(extract_text_corpus_pages_job, str(path), settings)
+                    else:
+                        future = executor.submit(extract_pdf_pages_job, str(path))
+                    futures[future] = path
+
+                for index, future in enumerate(as_completed(futures), start=1):
+                    path = futures[future]
+                    self.events.put(("status", f"Indexed {index}/{len(self.pdf_paths)}: {path.name}"))
+                    try:
+                        pdf_pages = future.result()
+                        if not pdf_pages and path.suffix.casefold() == ".pdf":
+                            errors.append(f"{path.name}: no extractable text found; PDF may be image-only or scanned.")
+                        elif not pdf_pages:
+                            errors.append(f"{path.name}: no XML-like H1-H5 documents found.")
+                        pages.extend(pdf_pages)
+                    except Exception as exc:
+                        errors.append(f"{path.name}: {exc}")
+        except BrokenProcessPool as exc:
+            errors.append(f"PDF parsing process failed: {exc}")
+
+        self.events.put(("indexed", pages, errors))
+
+    def run_search(self):
+        if not self.pages:
+            messagebox.showwarning("Not indexed", "Index sources before searching.")
+            return
+
+        term = self.term_var.get().strip()
+        if not term:
+            messagebox.showwarning("No search term", "Enter a search term.")
+            return
+
+        self.results_page = 0
+        self.current_search = {"mode": "kwic", "term": term}
+        self.start_search_thread("kwic", term=term)
+
+    def start_search_thread(self, mode, **kwargs):
+        if self.searching:
+            messagebox.showinfo("Searching", "A search is already running.")
+            return
+        self.searching = True
+        self.start_busy()
+        self.status_var.set("Searching...")
+        kwargs = self.search_kwargs(kwargs)
+        thread = threading.Thread(target=self._search_worker, args=(mode, kwargs), daemon=True)
+        thread.start()
+
+    def search_kwargs(self, kwargs, offset=None, limit=None):
+        kwargs["context_chars"] = max(1, int(self.context_var.get()))
+        kwargs["exclude_references"] = self.exclude_references_var.get()
+        kwargs["offset"] = self.results_page * self.results_page_size if offset is None else offset
+        kwargs["limit"] = self.results_page_size if limit is None else limit
+        kwargs["kwic_mode"] = self.kwic_mode_var.get()
+        kwargs["context_mode"] = self.context_mode_var.get()
+        kwargs["analysis_unit"] = self.analysis_unit_var.get()
+        kwargs["kwic_target"] = self.kwic_target_var.get()
+        kwargs["kwic_match_mode"] = self.kwic_match_mode_var.get()
+        kwargs["kwic_sort"] = self.kwic_sort_var.get()
+        kwargs["kwic_pos_filter"] = self.kwic_pos_filter
+        kwargs["variant_dictionary"] = self.variant_dictionary
+        return kwargs
+
+    def _search_worker(self, mode, kwargs):
+        try:
+            rows, has_more, label = self.perform_search(mode, kwargs)
+            self.events.put(("search_done", rows, label, mode, kwargs["offset"], kwargs["limit"], has_more, None))
+        except Exception as exc:
+            self.events.put(("search_done", [], "", mode, kwargs.get("offset", 0), kwargs.get("limit", 0), False, exc))
+
+    def perform_search(self, mode, kwargs):
+        context_chars = kwargs["context_chars"]
+        search_pages = units_for_analysis(self.pages, kwargs.get("analysis_unit", "Page"))
+        if kwargs.get("context_mode") == "Paragraph":
+            search_pages = units_for_analysis(search_pages, "Paragraph")
+        elif kwargs.get("context_mode") == "Selected unit":
+            context_chars = 100000
+        if mode == "kwic":
+            token_target = {
+                "surface": "surface",
+                "lemma": "lemma",
+                "normalized": "normalized",
+                "POS": "pos",
+                "conjugation type": "conj_type",
+                "conjugation form": "conj_form",
+            }.get(kwargs["kwic_target"], "normalized")
+            token_mode = {
+                "literal": "Partial match",
+                "regex": "Regex",
+                "complete match": "Complete match",
+                "partial match": "Partial match",
+                "forward match": "Forward match",
+                "backward match": "Backward match",
+            }.get(kwargs["kwic_match_mode"], "Complete match")
+            if kwargs["kwic_target"] != "raw text" or kwargs["context_mode"] == "Tokens" or kwargs["kwic_mode"] == "Lemma":
+                rows, has_more = token_kwic(
+                    search_pages,
+                    kwargs["term"],
+                    context_tokens=context_chars,
+                    offset=kwargs["offset"],
+                    limit=kwargs["limit"],
+                    variant_dictionary=kwargs["variant_dictionary"],
+                    target=token_target,
+                    mode=token_mode if kwargs["kwic_match_mode"] != "literal" else "Complete match",
+                    pos_filter=kwargs["kwic_pos_filter"],
+                    sort_key=kwargs["kwic_sort"],
+                )
+            elif kwargs["context_mode"] == "Sentence":
+                rows, has_more = sentence_kwic(
+                    search_pages,
+                    kwargs["term"],
+                    regex=kwargs["kwic_mode"] == "Regex",
+                    normalized=kwargs["kwic_mode"] == "Normalized",
+                    offset=kwargs["offset"],
+                    limit=kwargs["limit"],
+                    variant_dictionary=kwargs["variant_dictionary"],
+                )
+                rows = sort_kwic_rows(rows, kwargs["kwic_sort"])
+            else:
+                rows, has_more = search_kwic(
+                    search_pages,
+                    kwargs["term"],
+                    context_chars,
+                    kwargs["exclude_references"],
+                    offset=kwargs["offset"],
+                    limit=kwargs["limit"],
+                    regex=kwargs["kwic_mode"] == "Regex",
+                    normalized=kwargs["kwic_mode"] == "Normalized",
+                    variant_dictionary=kwargs["variant_dictionary"],
+                    match_mode=kwargs["kwic_match_mode"],
+                )
+                rows = sort_kwic_rows(rows, kwargs["kwic_sort"])
+            return rows, has_more, repr(kwargs["term"])
+        code_name = kwargs["code_name"]
+        rows, has_more = search_code_kwic(
+            search_pages,
+            code_name,
+            self.codes[code_name],
+            context_chars,
+            kwargs["exclude_references"],
+            offset=kwargs["offset"],
+            limit=kwargs["limit"],
+        )
+        return rows, has_more, f"code {code_name!r}"
+
+    def load_codes(self):
+        codebook_file = filedialog.askopenfilename(
+            title="Load codebook",
+        )
+        if not codebook_file:
+            return
+        self.load_codes_from_path(Path(codebook_file))
+
+    def load_codes_from_path(self, path):
+        try:
+            codes = parse_codebook(path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            messagebox.showerror("Load codes failed", str(exc))
+            return
+
+        self.codebook_path = path
+        self.codes = codes
+        code_names = sorted(codes)
+        self.code_combo.configure(values=code_names)
+        if code_names and self.code_var.get() not in codes:
+            self.code_var.set(code_names[0])
+        self.code_status_var.set(f"{len(codes)} codes loaded from {path.name}")
+
+    def show_vocabulary_search(self):
+        if not self.pages:
+            messagebox.showwarning("Not indexed", "Index sources before searching vocabulary.")
+            return
+        try:
+            require_tokenizer(self)
+        except RuntimeError:
+            return
+        VocabularySearchWindow(self)
+
+    def show_kwic_settings(self):
+        KWICSettingsWindow(self)
+
+    def add_vocabulary_word_to_codebook(self, word):
+        code_name = self.code_var.get() or "Vocabulary"
+        self.codes.setdefault(code_name, [])
+        if word not in self.codes[code_name]:
+            self.codes[code_name].append(word)
+        code_names = sorted(self.codes)
+        self.code_combo.configure(values=code_names)
+        self.code_var.set(code_name)
+        self.code_status_var.set(f"{len(self.codes)} codes available.")
+        self.status_var.set(f"Added {word} to code {code_name}.")
+
+    def add_vocabulary_word_to_exclude_list(self, word):
+        words = wordlist_words(self.exclude_words)
+        if word not in words:
+            words.append(word)
+        self.exclude_words = {"words": words, "regexes": normalize_wordlist(self.exclude_words)["regexes"]}
+        self.status_var.set(f"Added {word} to exclude list.")
+
+    def add_vocabulary_join_candidate(self, word):
+        parts = tuple(part for part in re.split(r"\s+", word.strip()) if part)
+        if len(parts) >= 2 and all(parts != existing for existing, _joined in self.join_rules):
+            self.join_rules.append((parts, "".join(parts)))
+            self.status_var.set(f"Added join candidate for {word}.")
+        else:
+            self.status_var.set(f"No join rule added for {word}.")
+
+    def load_bibtex(self):
+        bibtex_path = filedialog.askopenfilename(title="Load BibTeX file")
+        if not bibtex_path:
+            folder = filedialog.askdirectory(title="Or select a BibTeX folder")
+            bibtex_path = folder
+        if not bibtex_path:
+            return
+        self.start_busy()
+        self.status_var.set("Loading BibTeX...")
+        thread = threading.Thread(target=self._bibtex_worker, args=(Path(bibtex_path),), daemon=True)
+        thread.start()
+
+    def _bibtex_worker(self, path):
+        try:
+            entries = read_bibtex_path(path)
+            matches = match_bib_titles_to_pages(self.pages, entries) if self.pages else {}
+            self.events.put(("bibtex_done", path, entries, matches, None))
+        except Exception as exc:
+            self.events.put(("bibtex_done", path, [], {}, exc))
+
+    def load_bibtex_from_path(self, path, show_errors=True):
+        try:
+            entries = read_bibtex_path(path)
+        except Exception as exc:
+            if show_errors:
+                messagebox.showerror("Load BibTeX failed", str(exc))
+            return
+        self.bibtex_path = path
+        self.bib_entries = entries
+        self.apply_bib_matches()
+        self.bib_status_var.set(f"{len(entries)} BibTeX entries loaded from {path.name}")
+
+    def load_join_words(self):
+        path = filedialog.askopenfilename(title="Load token join wordlist")
+        if not path:
+            return
+        try:
+            self.join_rules = parse_join_rules(Path(path).read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            messagebox.showerror("Load join words failed", str(exc))
+            return
+        self.join_rules_path = Path(path)
+        for page in self.pages:
+            page.tokens = None
+            page.token_pos = None
+        self.status_var.set(f"Loaded {len(self.join_rules)} token join rules.")
+
+    def load_exclude_words(self):
+        path = filedialog.askopenfilename(title="Load co-occurrence exclude wordlist")
+        if not path:
+            return
+        try:
+            self.exclude_words = parse_wordlist(Path(path).read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            messagebox.showerror("Load exclude words failed", str(exc))
+            return
+        self.exclude_words_path = Path(path)
+        words = len(wordlist_words(self.exclude_words))
+        regexes = len(normalize_wordlist(self.exclude_words)["regexes"])
+        self.status_var.set(f"Loaded {words} excluded words and {regexes} excluded regexes.")
+
+    def load_variants(self):
+        path = filedialog.askopenfilename(title="Load variant dictionary")
+        if not path:
+            return
+        try:
+            self.variant_dictionary = parse_variant_dictionary(Path(path).read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            messagebox.showerror("Load variants failed", str(exc))
+            return
+        self.variant_dictionary_path = Path(path)
+        self.status_var.set(f"Loaded {len(self.variant_dictionary)} variant lookup entries.")
+
+    def show_compound_candidates(self):
+        if not self.pages:
+            messagebox.showwarning("Not indexed", "Index sources before finding compounds.")
+            return
+        try:
+            require_tokenizer(self)
+        except RuntimeError:
+            return
+        CompoundCandidateWindow(self)
+
+    def add_join_rules(self, candidates):
+        existing = {parts for parts, _joined in self.join_rules}
+        added = 0
+        for candidate in candidates:
+            if candidate.parts in existing:
+                continue
+            self.join_rules.append((candidate.parts, candidate.joined))
+            existing.add(candidate.parts)
+            added += 1
+        if added:
+            for page in self.pages:
+                page.tokens = None
+                page.token_pos = None
+                if hasattr(page, "_token_records"):
+                    delattr(page, "_token_records")
+        self.status_var.set(f"Added {added} compound join rules.")
+        return added
+
+    def apply_bib_matches(self):
+        if not self.pages or not self.bib_entries:
+            self.bib_matches = {}
+            return
+        self.bib_matches = match_bib_titles_to_pages(self.pages, self.bib_entries)
+        for page in self.pages:
+            if page.source_type == "txt":
+                continue
+            entry = self.bib_matches.get(str(page.path.resolve()))
+            page.title = entry.title if entry else ""
+            page.author = entry.author if entry else ""
+            page.pdf = entry.title if entry else page.path.name
+        if self.bib_entries:
+            self.bib_status_var.set(f"{len(self.bib_matches)} PDFs matched to BibTeX titles")
+        self.refresh_source_view()
+
+    def set_document_metadata(self, pdf_path, title, author):
+        raw_key = str(pdf_path)
+        resolved = str(Path(raw_key).resolve()) if Path(raw_key).exists() else raw_key
+        title = normalize_text(title)
+        author = normalize_text(author)
+        self.metadata_overrides[resolved] = {"title": title, "author": author}
+        updated = 0
+        display_name = raw_key
+        for page in self.pages:
+            if str(page.path.resolve()) != resolved and getattr(page, "document_id", "") != resolved:
+                continue
+            display_name = page.path.name
+            page.title = title
+            page.author = author
+            page.pdf = title or page.path.name
+            updated += 1
+        if updated:
+            self._render_results()
+            self.refresh_source_view()
+            self.status_var.set(f"Updated metadata for {display_name}.")
+        else:
+            self.refresh_source_view()
+            self.status_var.set(f"Saved metadata for {raw_key}; it will apply after indexing.")
+        return updated
+
+    def apply_metadata_overrides(self):
+        for page in self.pages:
+            metadata = self.metadata_overrides.get(getattr(page, "document_id", "")) or self.metadata_overrides.get(str(page.path.resolve()))
+            if not metadata:
+                continue
+            page.title = metadata.get("title", "")
+            page.author = metadata.get("author", "")
+            page.pdf = page.title or page.path.name
+        self.refresh_source_view()
+
+    def document_metadata_rows(self):
+        pages_by_document = defaultdict(list)
+        for page in self.pages:
+            pages_by_document[getattr(page, "document_id", str(page.path.resolve()))].append(page)
+        rows = []
+        seen_documents = set()
+        seen_source_paths = set()
+        for document_id, doc_pages in pages_by_document.items():
+            first_page = sorted(doc_pages, key=lambda item: (str(item.path), item.page or 0, getattr(item, "unit_index", 0)))[0]
+            key = document_id
+            seen_documents.add(key)
+            seen_source_paths.add(str(first_page.path.resolve()))
+            metadata = self.metadata_overrides.get(key, {})
+            body = normalize_text(" ".join(page.text for page in sorted(doc_pages, key=lambda item: getattr(item, "unit_index", item.page or 0))))
+            rows.append(
+                {
+                    "path": str(first_page.path.resolve()),
+                    "metadata_key": key,
+                    "document_id": document_id,
+                    "filename": first_page.path.name,
+                    "date": getattr(first_page, "document_date", "") or first_page.h1,
+                    "title": metadata.get("title", first_page.title),
+                    "author": metadata.get("author", first_page.author),
+                    "source_type": first_page.source_type,
+                    "pages": len(doc_pages),
+                    "body_preview": body[:240],
+                }
+            )
+        for path in self.pdf_paths:
+            key = str(path.resolve())
+            if key in seen_source_paths:
+                continue
+            doc_pages = []
+            first_page = doc_pages[0] if doc_pages else None
+            metadata = self.metadata_overrides.get(key, {})
+            source_type = first_page.source_type if first_page else path.suffix.casefold().lstrip(".")
+            rows.append(
+                {
+                    "path": key,
+                    "metadata_key": key,
+                    "document_id": key,
+                    "filename": path.name,
+                    "date": "",
+                    "title": metadata.get("title", first_page.title if first_page else ""),
+                    "author": metadata.get("author", first_page.author if first_page else ""),
+                    "source_type": source_type,
+                    "pages": len(doc_pages),
+                    "body_preview": "",
+                }
+            )
+        return sorted(rows, key=lambda row: (row["filename"], row["date"], row["title"]))
+
+    def open_metadata_manager(self):
+        if not self.pdf_paths:
+            messagebox.showwarning("No sources", "Add PDF or TXT sources first.")
+            return
+        MetadataWindow(self)
+
+    def show_crossref(self):
+        if not self.pages:
+            messagebox.showwarning("Not indexed", "Index sources before reading references.")
+            return
+        totals, per_document, examples = extract_citation_name_frequencies(self.pages)
+        CrossrefWindow(self, totals, per_document, examples)
+        self.status_var.set(f"Crossref extracted {len(totals)} cited names.")
+
+    def run_code_search(self):
+        if not self.pages:
+            messagebox.showwarning("Not indexed", "Index sources before searching.")
+            return
+        if not self.codes:
+            messagebox.showwarning("No codes", "Load a codebook first.")
+            return
+
+        code_name = self.code_var.get()
+        if code_name not in self.codes:
+            messagebox.showwarning("No code selected", "Select a code.")
+            return
+
+        self.results_page = 0
+        self.current_search = {"mode": "code", "code_name": code_name}
+        self.start_search_thread("code", code_name=code_name)
+
+    def _render_results(self):
+        self._clear_results()
+        self.configure_result_columns(show_code=any(row.get("code") for row in self.results))
+        start = self.results_page * self.results_page_size
+        end = start + len(self.results)
+        for index, row in enumerate(self.results):
+            item_id = self.tree.insert(
+                "",
+                tk.END,
+                values=(
+                    row.get("code", ""),
+                    row.get("title", row.get("pdf", "")),
+                    row.get("author", ""),
+                    row["page"],
+                    row["left"],
+                    row["keyword"],
+                    row["right"],
+                ),
+            )
+            self.tree_result_indexes[item_id] = index
+        if self.results:
+            more = "+" if self.results_has_more else ""
+            self.results_page_var.set(f"Showing {start + 1}-{end}{more} KWIC rows")
+        else:
+            self.results_page_var.set("No KWIC results.")
+
+    def previous_results_page(self):
+        if self.results_page <= 0 or not self.current_search:
+            return
+        self.results_page -= 1
+        self.start_search_thread(**self.current_search)
+
+    def next_results_page(self):
+        if not self.results_has_more or not self.current_search:
+            return
+        self.results_page += 1
+        self.start_search_thread(**self.current_search)
+
+    def _clear_results(self):
+        self.tree_result_indexes = {}
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+
+    def open_selected_pdf(self, _event=None):
+        selection = self.tree.selection()
+        if not selection:
+            return
+
+        index = self.tree_result_indexes.get(selection[0])
+        if index is None:
+            return
+
+        row = self.results[index]
+        source_path = Path(row["path"])
+        if source_path.suffix.casefold() != ".pdf":
+            TextSourceViewer(self, row)
+            return
+        PDFPageViewer(self, Path(row["path"]), row["page"], row["keyword"])
+
+    def show_result_context_menu(self, event):
+        item_id = self.tree.identify_row(event.y)
+        if not item_id:
+            return
+        self.tree.selection_set(item_id)
+        index = self.tree_result_indexes.get(item_id)
+        if index is None:
+            return
+        row = self.results[index]
+        column_id = self.tree.identify_column(event.x)
+        self.context_cell_value = self.context_value_for_column(row, column_id)
+        is_pdf = Path(row["path"]).suffix.casefold() == ".pdf"
+        self.result_menu.entryconfigure("Copy Cell", state=tk.NORMAL if self.context_cell_value else tk.DISABLED)
+        self.result_menu.entryconfigure("Open in PDF viewer", state=tk.NORMAL if is_pdf else tk.DISABLED)
+        self.result_menu.tk_popup(event.x_root, event.y_root)
+
+    def context_value_for_column(self, row, column_id):
+        display_columns = self.tree["displaycolumns"]
+        if display_columns == "#all":
+            visible_columns = self.tree["columns"]
+        else:
+            visible_columns = display_columns
+        try:
+            column_index = int(column_id.lstrip("#")) - 1
+            column_name = visible_columns[column_index]
+        except Exception:
+            return ""
+        if column_name == "title":
+            return row.get("title", row.get("pdf", ""))
+        if column_name == "author":
+            return row.get("author", "")
+        if column_name == "page":
+            return str(row.get("page", ""))
+        return str(row.get(column_name, ""))
+
+    def copy_to_clipboard(self, value):
+        self.clipboard_clear()
+        self.clipboard_append(value)
+        self.status_var.set("Copied to clipboard.")
+
+    def copy_context_cell(self):
+        if self.context_cell_value:
+            self.copy_to_clipboard(self.context_cell_value)
+
+    def copy_context_field(self, field):
+        selection = self.tree.selection()
+        if not selection:
+            return
+        index = self.tree_result_indexes.get(selection[0])
+        if index is None:
+            return
+        row = self.results[index]
+        if field == "filename":
+            value = Path(row["path"]).name
+        elif field == "title":
+            value = row.get("title", row.get("pdf", ""))
+        else:
+            value = row.get(field, "")
+        if value:
+            self.copy_to_clipboard(str(value))
+
+    def open_selected_in_system_pdf_viewer(self):
+        selection = self.tree.selection()
+        if not selection:
+            return
+        index = self.tree_result_indexes.get(selection[0])
+        if index is None:
+            return
+        row = self.results[index]
+        path = Path(row["path"])
+        if path.suffix.casefold() != ".pdf":
+            messagebox.showwarning("Not a PDF", "This result does not come from a PDF file.")
+            return
+        try:
+            open_file_with_system_viewer(path)
+        except Exception as exc:
+            messagebox.showerror("Open PDF failed", str(exc))
+
+    def export_csv(self):
+        if not self.results:
+            messagebox.showwarning("No results", "Run a KWIC search before exporting.")
+            return
+
+        output_path = filedialog.asksaveasfilename(
+            title="Save KWIC CSV",
+            defaultextension=".csv",
+        )
+        if not output_path:
+            return
+        selection = self.tree.selection()
+        rows = self.results
+        if selection and messagebox.askyesno("Export selected rows", "Export only selected KWIC rows?"):
+            indexes = [self.tree_result_indexes[item] for item in selection if item in self.tree_result_indexes]
+            rows = [self.results[index] for index in indexes]
+        elif self.current_search and messagebox.askyesno("Export all results", "Export all matching KWIC rows instead of the current page?"):
+            mode = self.current_search["mode"]
+            base = {key: value for key, value in self.current_search.items() if key != "mode"}
+            rows, _has_more, _label = self.perform_search(mode, self.search_kwargs(base, offset=0, limit=None))
+
+        with open(output_path, "w", encoding="utf-8", newline="") as out:
+            writer = csv.DictWriter(
+                out,
+                fieldnames=[
+                    "code",
+                    "search_term",
+                    "title",
+                    "author",
+                    "filename",
+                    "path",
+                    "page",
+                    "unit_id",
+                    "unit_type",
+                    "heading_path",
+                    "left",
+                    "L5",
+                    "L4",
+                    "L3",
+                    "L2",
+                    "L1",
+                    "keyword",
+                    "R1",
+                    "R2",
+                    "R3",
+                    "R4",
+                    "R5",
+                    "right",
+                ],
+            )
+            writer.writeheader()
+            for row in rows:
+                left_tokens = row.get("left_tokens", [])
+                right_tokens = row.get("right_tokens", [])
+                writer.writerow(
+                    {
+                        "code": row.get("code", ""),
+                        "search_term": row.get("search_term", row.get("keyword", "")),
+                        "title": row.get("title", row.get("pdf", "")),
+                        "author": row.get("author", ""),
+                        "filename": Path(row["path"]).name,
+                        "path": row["path"],
+                        "page": row["page"],
+                        "unit_id": row.get("unit_id", ""),
+                        "unit_type": row.get("unit_type", ""),
+                        "heading_path": row.get("heading_path", ""),
+                        "left": row["left"],
+                        "L5": left_tokens[-5] if len(left_tokens) >= 5 else "",
+                        "L4": left_tokens[-4] if len(left_tokens) >= 4 else "",
+                        "L3": left_tokens[-3] if len(left_tokens) >= 3 else "",
+                        "L2": left_tokens[-2] if len(left_tokens) >= 2 else "",
+                        "L1": left_tokens[-1] if len(left_tokens) >= 1 else "",
+                        "keyword": row["keyword"],
+                        "R1": right_tokens[0] if len(right_tokens) >= 1 else "",
+                        "R2": right_tokens[1] if len(right_tokens) >= 2 else "",
+                        "R3": right_tokens[2] if len(right_tokens) >= 3 else "",
+                        "R4": right_tokens[3] if len(right_tokens) >= 4 else "",
+                        "R5": right_tokens[4] if len(right_tokens) >= 5 else "",
+                        "right": row["right"],
+                    }
+                )
+
+        self.status_var.set(f"Exported: {output_path}")
+
+    def selected_pdf_path(self):
+        selection = self.source_tree.selection()
+        if not selection:
+            return None
+        selected = self.source_item_paths.get(selection[0])
+        if selected is None:
+            return None
+        selected = Path(selected)
+        for path in self.pdf_paths:
+            if path.resolve() == selected:
+                return path
+        return selected
+
+    def selected_document_id(self):
+        selection = self.source_tree.selection()
+        if not selection:
+            return None
+        return self.source_item_documents.get(selection[0])
+
+    def analysis_pages(self):
+        if not self.pages:
+            messagebox.showwarning("Not indexed", "Index sources before analyzing.")
+            return []
+
+        scope = self.analysis_level_var.get()
+        selected_path = self.selected_pdf_path()
+        selected_document_id = self.selected_document_id()
+        if scope == "Selected document" and selected_path is None and selected_document_id is None:
+            messagebox.showwarning("No document selected", "Select a source document first.")
+            return []
+
+        if scope == "Selected document" and selected_document_id:
+            scoped_pages = [page for page in self.pages if getattr(page, "document_id", "") == selected_document_id]
+        else:
+            scoped_pages = pages_for_scope(self.pages, scope, selected_path)
+        scoped_pages = units_for_analysis(scoped_pages, self.analysis_unit_var.get())
+        if not scoped_pages:
+            messagebox.showwarning("No text", "No indexed text is available for this analysis scope.")
+        return scoped_pages
+
+    def analysis_title(self):
+        if self.analysis_level_var.get() == "Selected document":
+            selected_document_id = self.selected_document_id()
+            for row in self.document_metadata_rows():
+                if row["document_id"] == selected_document_id:
+                    return row["title"] or row["filename"]
+            selected = self.selected_pdf_path()
+            return selected.name if selected else "Selected document"
+        return "Corpus"
+
+    def show_term_frequency(self):
+        if not self.pages:
+            messagebox.showwarning("Not indexed", "Index sources before analyzing.")
+            return
+        try:
+            require_tokenizer(self)
+        except RuntimeError:
+            return
+        TermFrequencySettingsWindow(self)
+
+    def show_analysis_dashboard(self):
+        if not self.pages:
+            messagebox.showwarning("Not indexed", "Index sources before analyzing.")
+            return
+        try:
+            require_tokenizer(self)
+        except RuntimeError:
+            return
+        term = self.term_var.get().strip()
+        AnalysisDashboardWindow(self, self.pages, term, self.join_rules, self.exclude_words, self.termfreq_pos_filter)
+
+    def build_term_frequency(self, settings):
+        self.analysis_level_var.set(settings["analysis_level"])
+        self.analysis_unit_var.set(settings.get("analysis_unit", self.analysis_unit_var.get()))
+        self.frequency_mode_var.set(settings.get("frequency_mode", "Term frequency"))
+        self.top_terms_var.set(settings["top_terms"])
+        self.termfreq_pos_filter = list(settings["pos_filter"])
+
+        scoped_pages = self.analysis_pages()
+        if not scoped_pages:
+            return
+        try:
+            tokenizer = require_tokenizer(self)
+        except RuntimeError:
+            return
+
+        limit = 1_000_000 if settings.get("all_words") else max(1, int(settings["top_terms"]))
+        try:
+            rows = frequency_rows(
+                scoped_pages,
+                limit,
+                settings.get("frequency_mode", "Term frequency"),
+                settings["pos_filter"],
+                self.exclude_words,
+            )
+        except RuntimeError as exc:
+            messagebox.showerror("Tokenizer unavailable", str(exc), parent=self)
+            return
+        FrequencyWindow(self, self.analysis_title(), rows)
+        self.status_var.set(f"Term frequency ready ({tokenizer}).")
+
+    def show_code_frequency(self):
+        scoped_pages = self.analysis_pages()
+        if not scoped_pages:
+            return
+        if not self.codes:
+            messagebox.showwarning("No codes", "Load a codebook first.")
+            return
+        totals, per_document = code_frequencies(
+            scoped_pages,
+            self.codes,
+            exclude_references=self.exclude_references_var.get(),
+        )
+        CodeFrequencyWindow(self, self.analysis_title(), totals, per_document, sorted(self.codes))
+        self.status_var.set("Code frequency ready.")
+
+    def show_cooccurrence_network(self):
+        if not self.pages:
+            messagebox.showwarning("Not indexed", "Index sources before analyzing.")
+            return
+        try:
+            require_tokenizer(self)
+        except RuntimeError:
+            return
+        CooccurrenceSettingsWindow(self)
+
+    def show_collocates(self):
+        term = self.term_var.get().strip()
+        if not term:
+            messagebox.showwarning("No term", "Enter a search term first.")
+            return
+        scoped_pages = self.analysis_pages()
+        if not scoped_pages:
+            return
+        try:
+            require_tokenizer(self)
+            target_count, rows = term_collocates(
+                scoped_pages,
+                term,
+                window=max(1, int(self.context_var.get())),
+                limit=max(1, int(self.top_terms_var.get())),
+                variant_dictionary=self.variant_dictionary,
+                pos_filter=self.termfreq_pos_filter,
+                excluded_words=self.exclude_words,
+            )
+        except RuntimeError as exc:
+            messagebox.showerror("Tokenizer unavailable", str(exc), parent=self)
+            return
+        CollocateWindow(self, term, target_count, rows)
+
+    def show_subcorpus_keywords(self):
+        selected = self.selected_pdf_path()
+        selected_document_id = self.selected_document_id()
+        if selected is None and selected_document_id is None:
+            messagebox.showwarning("No source selected", "Select a source in File Prep & Metadata first.")
+            return
+        if selected_document_id:
+            focus = [page for page in self.pages if getattr(page, "document_id", "") == selected_document_id]
+            reference = [page for page in self.pages if getattr(page, "document_id", "") != selected_document_id]
+        else:
+            focus = pages_for_scope(self.pages, "Selected document", selected)
+            reference = [page for page in self.pages if str(page.path.resolve()) != str(selected.resolve())]
+        focus = units_for_analysis(focus, self.analysis_unit_var.get())
+        reference = units_for_analysis(reference, self.analysis_unit_var.get())
+        if not focus or not reference:
+            messagebox.showwarning("Need comparison data", "Index the selected source and at least one reference source.")
+            return
+        try:
+            rows = keyword_comparison(
+                focus,
+                reference,
+                limit=max(1, int(self.top_terms_var.get())),
+                pos_filter=self.termfreq_pos_filter,
+                excluded_words=self.exclude_words,
+            )
+        except RuntimeError as exc:
+            messagebox.showerror("Tokenizer unavailable", str(exc), parent=self)
+            return
+        KeywordComparisonWindow(self, self.analysis_title(), rows)
+
+    def build_cooccurrence_network(self, settings):
+        self.analysis_level_var.set(settings["analysis_level"])
+        scoped_pages = self.analysis_pages()
+        if not scoped_pages:
+            return
+        try:
+            tokenizer = require_tokenizer(self)
+        except RuntimeError:
+            return
+
+        self.top_terms_var.set(settings["top_terms"])
+        self.min_jaccard_var.set(settings["min_score"])
+        self.cooc_metric_var.set(settings["metric"])
+        self.cooc_unit_var.set(settings["unit"])
+        self.cooc_window_var.set(settings["window_size"])
+        self.min_cooc_var.set(settings["min_cooccurrences"])
+        self.min_term_count_var.set(settings["min_term_count"])
+        self.max_term_percent_var.set(settings["max_term_percent"])
+        self.top_edges_var.set(settings["top_edges"])
+        self.cooc_pos_filter = list(settings["pos_filter"])
+
+        limit = max(2, int(settings["top_terms"]))
+        min_score = float(settings["min_score"])
+        metric = settings["metric"]
+        if metric != "PMI":
+            min_score = max(0.0, min(1.0, min_score))
+        top_edges = max(1, int(settings["top_edges"]))
+        min_cooc = max(1, int(settings["min_cooccurrences"]))
+        min_term_count = max(1, int(settings["min_term_count"]))
+        max_term_percent = max(1.0, min(100.0, float(settings["max_term_percent"])))
+        unit = settings["unit"]
+        window_size = max(10, int(settings["window_size"]))
+        pos_filter = settings["pos_filter"]
+        try:
+            edges, node_weights, metadata = cooccurrence_network(
+                scoped_pages,
+                top_terms=limit,
+                top_edges=top_edges,
+                min_score=min_score,
+                min_term_count=min_term_count,
+                max_term_percent=max_term_percent,
+                min_cooccurrences=min_cooc,
+                metric=metric,
+                unit=unit,
+                window_size=window_size,
+                join_rules=self.join_rules,
+                excluded_words=self.exclude_words,
+                pos_filter=pos_filter,
+            )
+        except RuntimeError as exc:
+            messagebox.showerror("Tokenizer unavailable", str(exc), parent=self)
+            return
+        CooccurrenceWindow(
+            self,
+            self.analysis_title(),
+            scoped_pages,
+            edges,
+            node_weights,
+            metadata,
+            min_score,
+        )
+        self.status_var.set(f"Co-occurrence network ready ({tokenizer}).")
+
+    def _process_events(self):
+        try:
+            while True:
+                event = self.events.get_nowait()
+                if event[0] == "status":
+                    self.status_var.set(event[1])
+                elif event[0] == "indexed":
+                    self.pages = event[1]
+                    self.apply_bib_matches()
+                    self.apply_metadata_overrides()
+                    errors = event[2]
+                    self.indexing = False
+                    self.stop_busy()
+                    status = f"Indexed {len(self.pdf_paths)} sources, {len(self.pages)} text units."
+                    if errors:
+                        status += f" Errors: {len(errors)}"
+                        messagebox.showwarning("Indexing errors", "\n".join(errors[:20]))
+                    self.status_var.set(status)
+                elif event[0] == "search_done":
+                    rows = event[1]
+                    label = event[2]
+                    mode = event[3]
+                    offset = event[4]
+                    limit = event[5]
+                    has_more = event[6]
+                    error = event[7]
+                    self.searching = False
+                    self.stop_busy()
+                    if error:
+                        messagebox.showerror("Search failed", str(error))
+                        self.status_var.set("Search failed.")
+                        continue
+                    self.results = rows
+                    self.results_has_more = has_more
+                    self._render_results()
+                    end = offset + len(rows)
+                    if rows:
+                        more = " More available." if has_more else ""
+                        self.status_var.set(f"Matches {offset + 1}-{end} for {label}.{more}")
+                    else:
+                        self.status_var.set(f"No matches for {label}.")
+                elif event[0] == "preprocessed":
+                    total_tokens, error = event[1], event[2]
+                    self.stop_busy()
+                    if error:
+                        messagebox.showerror("Pre-processing failed", str(error))
+                        self.status_var.set("Pre-processing failed.")
+                        continue
+                    if self.project_path is not None:
+                        try:
+                            self.save_project()
+                        except Exception:
+                            pass
+                    self.status_var.set(f"Pre-processing complete: {total_tokens} tokens cached.")
+                elif event[0] == "bibtex_done":
+                    path, entries, matches, error = event[1], event[2], event[3], event[4]
+                    self.stop_busy()
+                    if error:
+                        messagebox.showerror("Load BibTeX failed", str(error))
+                        self.status_var.set("BibTeX load failed.")
+                        continue
+                    self.bibtex_path = path
+                    self.bib_entries = entries
+                    self.bib_matches = matches
+                    for page in self.pages:
+                        entry = self.bib_matches.get(str(page.path.resolve()))
+                        page.title = entry.title if entry else ""
+                        page.author = entry.author if entry else ""
+                        page.pdf = entry.title if entry else page.path.name
+                    self.bib_status_var.set(f"{len(entries)} BibTeX entries; {len(matches)} PDFs matched")
+                    self.status_var.set("BibTeX loaded.")
+        except queue.Empty:
+            pass
+
+        self.after(100, self._process_events)
+
+
+class AnalysisDashboardWindow(tk.Toplevel):
+    PALETTE = ["#4e79a7", "#f28e2b", "#59a14f", "#e15759", "#76b7b2", "#edc949", "#b07aa1", "#9c755f"]
+
+    def __init__(self, parent, pages, term, join_rules, excluded_words, pos_filter):
+        super().__init__(parent)
+        self.title("Analysis Dashboard")
+        self.geometry("1300x850")
+        self.pages = pages
+        self.term = term
+        self.join_rules = join_rules
+        self.excluded_words = excluded_words
+        self.pos_filter = pos_filter
+        self._build_ui()
+
+    def set_canvas_scrollregion(self, canvas, width, height):
+        canvas.configure(scrollregion=(0, 0, max(width, canvas.winfo_width()), max(height, canvas.winfo_height())))
+
+    def _build_ui(self):
+        notebook = ttk.Notebook(self)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+        self.add_overview_tab(notebook)
+        self.add_term_frequency_tab(notebook)
+        self.add_kwic_heatmap_tab(notebook)
+        self.add_collocate_tab(notebook)
+        self.add_script_profile_tab(notebook)
+        self.add_pos_profile_tab(notebook)
+        self.add_ego_network_tab(notebook)
+        self.add_document_term_tab(notebook)
+        self.add_timeline_tab(notebook)
+        self.add_similarity_tab(notebook)
+
+    def canvas_tab(self, notebook, title):
+        frame = ttk.Frame(notebook)
+        notebook.add(frame, text=title)
+        canvas = tk.Canvas(frame, background="white")
+        y_scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=canvas.yview)
+        x_scroll = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=canvas.xview)
+        canvas.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set, scrollregion=(0, 0, 1200, 800))
+        canvas.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        canvas.bind("<MouseWheel>", lambda event, item=canvas: item.yview_scroll(int(-1 * (event.delta / 120)), "units"))
+        canvas.bind("<Shift-MouseWheel>", lambda event, item=canvas: item.xview_scroll(int(-1 * (event.delta / 120)), "units"))
+        return frame, canvas
+
+    def add_overview_tab(self, notebook):
+        outer = ttk.Frame(notebook)
+        notebook.add(outer, text="Overview")
+        canvas = tk.Canvas(outer, background="white")
+        y_scroll = ttk.Scrollbar(outer, orient=tk.VERTICAL, command=canvas.yview)
+        x_scroll = ttk.Scrollbar(outer, orient=tk.HORIZONTAL, command=canvas.xview)
+        frame = ttk.Frame(canvas, padding=12)
+        window_id = canvas.create_window((0, 0), window=frame, anchor=tk.NW)
+        canvas.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        outer.rowconfigure(0, weight=1)
+        outer.columnconfigure(0, weight=1)
+        frame.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window_id, width=max(event.width, 900)))
+        canvas.bind("<MouseWheel>", lambda event: canvas.yview_scroll(int(-1 * (event.delta / 120)), "units"))
+        canvas.bind("<Shift-MouseWheel>", lambda event: canvas.xview_scroll(int(-1 * (event.delta / 120)), "units"))
+        docs = grouped_documents(self.pages)
+        token_total = 0
+        for page in self.pages:
+            token_total += len(page_tokens(page, self.join_rules, self.excluded_words, self.pos_filter))
+        rows = [
+            ("Documents", len(docs)),
+            ("Text units/pages", len(self.pages)),
+            ("Tokens", token_total),
+            ("Current term", self.term or "(none)"),
+            ("Tokenizer POS filter", ", ".join(self.pos_filter or [])),
+        ]
+        for index, (label, value) in enumerate(rows):
+            ttk.Label(frame, text=label, font=("TkDefaultFont", 12, "bold")).grid(row=index, column=0, sticky=tk.W, pady=6)
+            ttk.Label(frame, text=str(value), wraplength=900).grid(row=index, column=1, sticky=tk.W, pady=6, padx=(12, 0))
+
+    def add_term_frequency_tab(self, notebook):
+        _frame, canvas = self.canvas_tab(notebook, "Term Frequency")
+        rows = term_frequencies(self.pages, 30, self.join_rules, self.excluded_words, self.pos_filter)
+        canvas.after(100, lambda: self.draw_bar_chart(canvas, rows, "Top Terms"))
+
+    def add_kwic_heatmap_tab(self, notebook):
+        _frame, canvas = self.canvas_tab(notebook, "KWIC Heatmap")
+        data = self.kwic_heatmap_data()
+        canvas.after(100, lambda: self.draw_heatmap(canvas, data, "Document Positions"))
+
+    def add_collocate_tab(self, notebook):
+        _frame, canvas = self.canvas_tab(notebook, "Collocates")
+        if not self.term:
+            canvas.after(100, lambda: canvas.create_text(20, 20, anchor=tk.NW, text="Enter a search term to show collocates."))
+            return
+        _count, rows = term_collocates(self.pages, self.term, window=8, limit=25, pos_filter=self.pos_filter, excluded_words=self.excluded_words)
+        canvas.after(100, lambda: self.draw_bar_chart(canvas, rows, f"Collocates for {self.term}"))
+
+    def add_script_profile_tab(self, notebook):
+        _frame, canvas = self.canvas_tab(notebook, "Scripts")
+        rows = script_profiles(self.pages)
+        canvas.after(100, lambda: self.draw_stacked_bars(canvas, rows, ["Kanji", "Hiragana", "Katakana", "Latin", "Number", "Other"], "Script Profile"))
+
+    def add_pos_profile_tab(self, notebook):
+        _frame, canvas = self.canvas_tab(notebook, "POS")
+        rows = pos_profiles(self.pages, self.join_rules, self.excluded_words)
+        canvas.after(100, lambda: self.draw_stacked_bars(canvas, rows, POS_CATEGORIES, "POS Distribution"))
+
+    def add_ego_network_tab(self, notebook):
+        _frame, canvas = self.canvas_tab(notebook, "Ego Network")
+        if not self.term:
+            canvas.after(100, lambda: canvas.create_text(20, 20, anchor=tk.NW, text="Enter a search term to show ego network."))
+            return
+        _count, collocates = term_collocates(self.pages, self.term, window=8, limit=20, pos_filter=self.pos_filter, excluded_words=self.excluded_words)
+        canvas.after(100, lambda: self.draw_ego_network(canvas, self.term, collocates))
+
+    def add_document_term_tab(self, notebook):
+        _frame, canvas = self.canvas_tab(notebook, "Doc-Term Heatmap")
+        terms, doc_counts = document_term_matrix(self.pages, 25, self.pos_filter, self.excluded_words)
+        canvas.after(100, lambda: self.draw_doc_term_heatmap(canvas, terms, doc_counts))
+
+    def add_timeline_tab(self, notebook):
+        _frame, canvas = self.canvas_tab(notebook, "Timeline")
+        rows = timeline_counts(self.pages, self.term or None)
+        label = f"Timeline for {self.term}" if self.term else "Documents by Year"
+        canvas.after(100, lambda: self.draw_bar_chart(canvas, rows, label))
+
+    def add_similarity_tab(self, notebook):
+        _frame, canvas = self.canvas_tab(notebook, "Similarity Map")
+        points = similarity_points(self.pages, 50, self.pos_filter, self.excluded_words)
+        canvas.after(100, lambda: self.draw_similarity_map(canvas, points))
+
+    def draw_bar_chart(self, canvas, rows, title):
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), 700)
+        height = max(canvas.winfo_height(), 90 + max(len(rows), 1) * 34)
+        self.set_canvas_scrollregion(canvas, width, height)
+        canvas.create_text(20, 20, anchor=tk.NW, text=title, font=("TkDefaultFont", 14, "bold"))
+        if not rows:
+            canvas.create_text(20, 55, anchor=tk.NW, text="No data.")
+            return
+        max_value = max(value for _label, value in rows) or 1
+        top = 60
+        bar_height = max(12, min(24, (height - top - 20) / len(rows) - 4))
+        label_width = 220
+        for index, (label, value) in enumerate(rows):
+            y = top + index * (bar_height + 4)
+            bar_width = (width - label_width - 80) * (value / max_value)
+            canvas.create_text(10, y + bar_height / 2, anchor=tk.W, text=str(label)[:34])
+            canvas.create_rectangle(label_width, y, label_width + bar_width, y + bar_height, fill="#4e79a7", outline="")
+            canvas.create_text(label_width + bar_width + 6, y + bar_height / 2, anchor=tk.W, text=str(value))
+
+    def draw_heatmap(self, canvas, data, title):
+        canvas.delete("all")
+        cell = 24
+        width = max(canvas.winfo_width(), 260 + 10 * cell)
+        height = max(canvas.winfo_height(), 90 + max(len(data), 1) * cell)
+        self.set_canvas_scrollregion(canvas, width, height)
+        canvas.create_text(20, 20, anchor=tk.NW, text=title, font=("TkDefaultFont", 14, "bold"))
+        if not data:
+            canvas.create_text(20, 55, anchor=tk.NW, text="No current search term or no matches.")
+            return
+        x0, y0 = 220, 60
+        max_value = max(max(row) for _title, row in data) or 1
+        for col in range(10):
+            canvas.create_text(x0 + col * cell + cell / 2, y0 - 12, text=str(col + 1))
+        for row_index, (title, row) in enumerate(data):
+            y = y0 + row_index * cell
+            canvas.create_text(10, y + cell / 2, anchor=tk.W, text=title[:32])
+            for col, value in enumerate(row):
+                intensity = int(255 - 180 * (value / max_value))
+                color = f"#{intensity:02x}{intensity:02x}ff"
+                canvas.create_rectangle(x0 + col * cell, y, x0 + (col + 1) * cell, y + cell, fill=color, outline="#dddddd")
+
+    def draw_stacked_bars(self, canvas, rows, categories, title):
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), 800)
+        height = max(canvas.winfo_height(), 90 + min(len(rows), 30) * 30)
+        self.set_canvas_scrollregion(canvas, width, height)
+        canvas.create_text(20, 20, anchor=tk.NW, text=title, font=("TkDefaultFont", 14, "bold"))
+        y = 60
+        for row_index, (doc_title, counts) in enumerate(rows[:30]):
+            total = sum(counts.values()) or 1
+            x = 220
+            canvas.create_text(10, y + 10, anchor=tk.W, text=doc_title[:32])
+            for index, category in enumerate(categories):
+                value = counts.get(category, 0)
+                if not value:
+                    continue
+                w = (width - 280) * (value / total)
+                canvas.create_rectangle(x, y, x + w, y + 20, fill=self.PALETTE[index % len(self.PALETTE)], outline="")
+                x += w
+            y += 26
+
+    def draw_ego_network(self, canvas, term, collocates):
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), 900)
+        height = max(canvas.winfo_height(), 700)
+        self.set_canvas_scrollregion(canvas, width, height)
+        cx, cy = width / 2, height / 2
+        canvas.create_oval(cx - 36, cy - 36, cx + 36, cy + 36, fill="#4e79a7", outline="#333333")
+        canvas.create_text(cx, cy, text=term, fill="white")
+        max_count = max((count for _word, count in collocates), default=1)
+        radius = min(width, height) * 0.36
+        for index, (word, count) in enumerate(collocates):
+            angle = 2 * math.pi * index / max(len(collocates), 1)
+            x, y = cx + math.cos(angle) * radius, cy + math.sin(angle) * radius
+            canvas.create_line(cx, cy, x, y, fill="#9ab")
+            size = 10 + 20 * (count / max_count)
+            canvas.create_oval(x - size, y - size, x + size, y + size, fill="#f28e2b", outline="#333333")
+            canvas.create_text(x, y + size + 12, text=word)
+
+    def draw_doc_term_heatmap(self, canvas, terms, doc_counts):
+        data = []
+        for title, counts in doc_counts[:35]:
+            data.append((title, [counts[term] for term in terms[:20]]))
+        self.draw_heatmap(canvas, data, "Document-Term Heatmap")
+
+    def draw_similarity_map(self, canvas, points):
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), 1000)
+        height = max(canvas.winfo_height(), 700)
+        self.set_canvas_scrollregion(canvas, width, height)
+        canvas.create_text(20, 20, anchor=tk.NW, text="Similarity Map", font=("TkDefaultFont", 14, "bold"))
+        if not points:
+            canvas.create_text(20, 55, anchor=tk.NW, text="No data.")
+            return
+        for title, x_norm, y_norm in points:
+            x = 80 + x_norm * (width - 160)
+            y = 70 + y_norm * (height - 140)
+            canvas.create_oval(x - 7, y - 7, x + 7, y + 7, fill="#59a14f", outline="#333333")
+            canvas.create_text(x + 10, y, anchor=tk.W, text=title[:28])
+
+    def kwic_heatmap_data(self):
+        if not self.term:
+            return []
+        pattern = re.compile(re.escape(self.term), re.IGNORECASE if is_ascii(self.term) else 0)
+        rows = []
+        for doc in grouped_documents(self.pages):
+            text = doc["text"]
+            if not text:
+                continue
+            buckets = [0] * 10
+            for match in pattern.finditer(text):
+                bucket = min(9, int((match.start() / max(len(text), 1)) * 10))
+                buckets[bucket] += 1
+            if any(buckets):
+                rows.append((doc["title"], buckets))
+        return rows[:35]
+
+
+class VocabularySearchWindow(tk.Toplevel):
+    TARGETS = {
+        "Lemma/baseform": "lemma",
+        "Surface form": "surface",
+        "POS": "pos",
+        "Conjugation type": "conj_type",
+        "Conjugation form": "conj_form",
+    }
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.parent = parent
+        self.title("Search Words")
+        self.geometry("1050x720")
+        self.rows = []
+        self.pos_vars = {}
+        self._build_ui()
+        self.refresh()
+
+    def _build_ui(self):
+        toolbar = ttk.Frame(self, padding=8)
+        toolbar.pack(fill=tk.X)
+        ttk.Label(toolbar, text="Search").pack(side=tk.LEFT)
+        self.query_var = tk.StringVar()
+        entry = ttk.Entry(toolbar, textvariable=self.query_var, width=28)
+        entry.pack(side=tk.LEFT, padx=(6, 8))
+        entry.bind("<Return>", lambda _event: self.refresh())
+
+        self.mode_var = tk.StringVar(value="Partial match")
+        ttk.Combobox(
+            toolbar,
+            textvariable=self.mode_var,
+            values=["Complete match", "Partial match", "Forward match", "Backward match", "Regex"],
+            state="readonly",
+            width=16,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        self.target_var = tk.StringVar(value="Lemma/baseform")
+        ttk.Combobox(
+            toolbar,
+            textvariable=self.target_var,
+            values=list(self.TARGETS),
+            state="readonly",
+            width=18,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(toolbar, text="Search", command=self.refresh).pack(side=tk.LEFT)
+        ttk.Button(toolbar, text="Stats", command=self.show_stats).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(toolbar, text="Export CSV", command=self.export_csv).pack(side=tk.RIGHT)
+
+        pos_frame = ttk.LabelFrame(self, text="POS filter", padding=6)
+        pos_frame.pack(fill=tk.X, padx=8, pady=(0, 8))
+        for index, pos in enumerate(POS_CATEGORIES):
+            var = tk.BooleanVar(value=pos in DEFAULT_TERM_FREQUENCY_POS)
+            self.pos_vars[pos] = var
+            ttk.Checkbutton(pos_frame, text=pos, variable=var).grid(row=index // 7, column=index % 7, sticky=tk.W)
+
+        columns = ("lemma", "surfaces", "pos", "raw_pos", "tf", "df", "conj_type", "conj_form")
+        self.tree = ttk.Treeview(self, columns=columns, show="headings")
+        headings = {
+            "lemma": "Lemma",
+            "surfaces": "Surface forms",
+            "pos": "KH POS",
+            "raw_pos": "Raw POS",
+            "tf": "TF",
+            "df": "DF (cases)",
+            "conj_type": "Conj. type",
+            "conj_form": "Conj. form",
+        }
+        widths = {"lemma": 180, "surfaces": 220, "pos": 100, "raw_pos": 180, "tf": 70, "df": 70, "conj_type": 120, "conj_form": 120}
+        for column, text in headings.items():
+            self.tree.heading(column, text=text)
+            self.tree.column(column, width=widths[column], anchor=tk.E if column in {"tf", "df"} else tk.W)
+        y_scroll = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=y_scroll.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 8))
+        y_scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 8), pady=(0, 8))
+        self.tree.bind("<Double-1>", lambda _event: self.open_kwic_for_selection("lemma"))
+
+        self.menu = tk.Menu(self, tearoff=False)
+        self.menu.add_command(label="Open lemma KWIC", command=lambda: self.open_kwic_for_selection("lemma"))
+        self.menu.add_command(label="Open surface KWIC", command=lambda: self.open_kwic_for_selection("surface"))
+        self.menu.add_command(label="Copy word", command=self.copy_selection)
+        self.menu.add_separator()
+        self.menu.add_command(label="Add to codebook", command=self.add_to_codebook)
+        self.menu.add_command(label="Add to exclude list", command=self.add_to_exclude)
+        self.menu.add_command(label="Add join candidate", command=self.add_join_candidate)
+        self.tree.bind("<Button-2>", self.show_menu)
+        self.tree.bind("<Button-3>", self.show_menu)
+
+    def selected_pos(self):
+        return [pos for pos, var in self.pos_vars.items() if var.get()]
+
+    def refresh(self):
+        try:
+            scoped = self.parent.analysis_pages() or self.parent.pages
+            self.rows = search_vocabulary(
+                scoped,
+                self.query_var.get().strip(),
+                self.mode_var.get(),
+                self.TARGETS[self.target_var.get()],
+                self.selected_pos(),
+            )
+        except RuntimeError as exc:
+            messagebox.showerror("Vocabulary search failed", str(exc), parent=self)
+            return
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for index, row in enumerate(self.rows):
+            self.tree.insert(
+                "",
+                tk.END,
+                iid=str(index),
+                values=(
+                    row.lemma,
+                    ", ".join(row.surfaces[:8]),
+                    row.pos_kh,
+                    ", ".join(row.pos_raw[:4]),
+                    row.tf,
+                    row.df,
+                    ", ".join(row.conj_types[:4]),
+                    ", ".join(row.conj_forms[:4]),
+                ),
+            )
+        self.parent.status_var.set(f"Vocabulary search returned {len(self.rows)} rows.")
+
+    def selected_entry(self):
+        selection = self.tree.selection()
+        if not selection:
+            return None
+        return self.rows[int(selection[0])]
+
+    def selected_word(self, target="lemma"):
+        entry = self.selected_entry()
+        if entry is None:
+            return ""
+        return entry.surfaces[0] if target == "surface" and entry.surfaces else entry.lemma
+
+    def open_kwic_for_selection(self, target):
+        word = self.selected_word(target)
+        if not word:
+            return
+        self.parent.term_var.set(word)
+        self.parent.kwic_target_var.set("surface" if target == "surface" else "lemma")
+        self.parent.context_mode_var.set("Tokens")
+        self.parent.run_search()
+
+    def copy_selection(self):
+        word = self.selected_word("lemma")
+        if word:
+            self.parent.copy_to_clipboard(word)
+
+    def add_to_codebook(self):
+        word = self.selected_word("lemma")
+        if word:
+            self.parent.add_vocabulary_word_to_codebook(word)
+
+    def add_to_exclude(self):
+        word = self.selected_word("lemma")
+        if word:
+            self.parent.add_vocabulary_word_to_exclude_list(word)
+
+    def add_join_candidate(self):
+        word = self.selected_word("surface")
+        if word:
+            self.parent.add_vocabulary_join_candidate(word)
+
+    def show_menu(self, event):
+        item_id = self.tree.identify_row(event.y)
+        if item_id:
+            self.tree.selection_set(item_id)
+            self.menu.tk_popup(event.x_root, event.y_root)
+
+    def show_stats(self):
+        scoped = self.parent.analysis_pages() or self.parent.pages
+        VocabularyStatsWindow(self, vocabulary_statistics(scoped, self.selected_pos()))
+
+    def export_csv(self):
+        output_path = filedialog.asksaveasfilename(title="Save vocabulary CSV", defaultextension=".csv")
+        if not output_path:
+            return
+        with open(output_path, "w", encoding="utf-8", newline="") as out:
+            writer = csv.writer(out)
+            writer.writerow(["lemma", "surface_forms", "kh_pos", "raw_pos", "tf", "df", "conj_types", "conj_forms"])
+            for row in self.rows:
+                writer.writerow(
+                    [
+                        row.lemma,
+                        "; ".join(row.surfaces),
+                        row.pos_kh,
+                        "; ".join(row.pos_raw),
+                        row.tf,
+                        row.df,
+                        "; ".join(row.conj_types),
+                        "; ".join(row.conj_forms),
+                    ]
+                )
+
+
+class VocabularyStatsWindow(tk.Toplevel):
+    def __init__(self, parent, stats):
+        super().__init__(parent)
+        self.title("Vocabulary Statistics")
+        self.geometry("900x640")
+        self.stats = stats
+        self._build_ui()
+
+    def _build_ui(self):
+        top = ttk.Frame(self, padding=10)
+        top.pack(fill=tk.X)
+        metrics = [
+            ("Total tokens", self.stats["total_tokens"]),
+            ("Total types", self.stats["total_types"]),
+            ("Analyzed tokens", self.stats["analyzed_tokens"]),
+            ("Analyzed types", self.stats["analyzed_types"]),
+        ]
+        for label, value in metrics:
+            ttk.Label(top, text=f"{label}: {value}").pack(side=tk.LEFT, padx=(0, 18))
+        canvas = tk.Canvas(self, background="white")
+        canvas.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        canvas.after(100, lambda: self.draw(canvas))
+
+    def draw(self, canvas):
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), 600)
+        height = max(canvas.winfo_height(), 380)
+        data = self.stats["tf_df"]
+        if not data:
+            canvas.create_text(20, 20, anchor=tk.NW, text="No vocabulary data.")
+            return
+        max_tf = max(tf for _term, _pos, tf, _df in data) or 1
+        max_df = max(df for _term, _pos, _tf, df in data) or 1
+        canvas.create_text(20, 20, anchor=tk.NW, text="TF-DF scatter")
+        canvas.create_line(60, height - 50, width - 30, height - 50, fill="#444")
+        canvas.create_line(60, 50, 60, height - 50, fill="#444")
+        for _term, _pos, tf, df in data[:2500]:
+            x = 60 + (df / max_df) * (width - 100)
+            y = height - 50 - (tf / max_tf) * (height - 110)
+            canvas.create_oval(x - 2, y - 2, x + 2, y + 2, fill="#4e79a7", outline="")
+
+
+class KWICSettingsWindow(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.parent = parent
+        self.title("KWIC Settings")
+        self.geometry("560x640")
+        self.pos_vars = {}
+        self._build_ui()
+        self.transient(parent)
+        self.grab_set()
+
+    def _build_ui(self):
+        outer = ttk.Frame(self, padding=12)
+        outer.pack(fill=tk.BOTH, expand=True)
+        grid = ttk.Frame(outer)
+        grid.pack(fill=tk.X)
+
+        fields = [
+            ("Search target", "target", self.parent.kwic_target_var, ["raw text", "surface", "lemma", "normalized", "POS", "conjugation type", "conjugation form"]),
+            ("Search mode", "mode", self.parent.kwic_match_mode_var, ["literal", "regex", "complete match", "partial match", "forward match", "backward match"]),
+            ("Context", "context", self.parent.context_mode_var, ["Characters", "Tokens", "Sentence", "Paragraph", "Selected unit"]),
+            ("Unit", "unit", self.parent.analysis_unit_var, ANALYSIS_UNIT_TYPES),
+            ("Sort", "sort", self.parent.kwic_sort_var, ["document order", "title", "author", "keyword", "L1", "L2", "L3", "L4", "L5", "R1", "R2", "R3", "R4", "R5"]),
+        ]
+        self.vars = {}
+        for row, (label, key, parent_var, values) in enumerate(fields):
+            ttk.Label(grid, text=label).grid(row=row, column=0, sticky=tk.W, pady=4)
+            var = tk.StringVar(value=parent_var.get())
+            self.vars[key] = var
+            ttk.Combobox(grid, textvariable=var, values=values, state="readonly", width=24).grid(row=row, column=1, sticky=tk.W, pady=4)
+
+        self.exclude_var = tk.BooleanVar(value=self.parent.exclude_references_var.get())
+        ttk.Checkbutton(grid, text="Exclude references", variable=self.exclude_var).grid(row=len(fields), column=1, sticky=tk.W, pady=4)
+
+        pos_frame = ttk.LabelFrame(outer, text="POS filter", padding=8)
+        pos_frame.pack(fill=tk.BOTH, expand=True, pady=(12, 8))
+        selected = set(self.parent.kwic_pos_filter or POS_CATEGORIES)
+        for index, pos in enumerate(POS_CATEGORIES):
+            var = tk.BooleanVar(value=pos in selected)
+            self.pos_vars[pos] = var
+            ttk.Checkbutton(pos_frame, text=pos, variable=var).grid(row=index // 3, column=index % 3, sticky=tk.W, padx=(0, 16), pady=2)
+
+        actions = ttk.Frame(outer)
+        actions.pack(fill=tk.X)
+        ttk.Button(actions, text="Apply", command=self.apply).pack(side=tk.RIGHT)
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=(0, 6))
+
+    def apply(self):
+        self.parent.kwic_target_var.set(self.vars["target"].get())
+        self.parent.kwic_match_mode_var.set(self.vars["mode"].get())
+        self.parent.context_mode_var.set(self.vars["context"].get())
+        self.parent.analysis_unit_var.set(self.vars["unit"].get())
+        self.parent.kwic_sort_var.set(self.vars["sort"].get())
+        self.parent.exclude_references_var.set(self.exclude_var.get())
+        self.parent.kwic_pos_filter = [pos for pos, var in self.pos_vars.items() if var.get()]
+        self.destroy()
+
+
+class FrequencyWindow(tk.Toplevel):
+    def __init__(self, parent, title, rows):
+        super().__init__(parent)
+        self.title(f"Term Frequency - {title}")
+        self.geometry("520x700")
+        self.rows = rows
+        self._build_ui(title)
+
+    def _build_ui(self, title):
+        toolbar = ttk.Frame(self, padding=8)
+        toolbar.pack(fill=tk.X)
+        ttk.Label(toolbar, text=title).pack(side=tk.LEFT)
+        ttk.Button(toolbar, text="Export CSV", command=self.export_csv).pack(side=tk.RIGHT)
+
+        columns = ("rank", "term", "frequency", "df")
+        tree = ttk.Treeview(self, columns=columns, show="headings")
+        self.tree = tree
+        tree.heading("rank", text="#")
+        tree.heading("term", text="Term")
+        tree.heading("frequency", text="Frequency")
+        tree.heading("df", text="DF (cases)")
+        tree.column("rank", width=50, anchor=tk.CENTER)
+        tree.column("term", width=300, anchor=tk.W)
+        tree.column("frequency", width=120, anchor=tk.E)
+        tree.column("df", width=90, anchor=tk.E)
+
+        scroll = ttk.Scrollbar(self, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 8))
+        scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 8), pady=(0, 8))
+
+        for rank, row in enumerate(self.rows, start=1):
+            term, frequency = row[0], row[1]
+            df = row[2] if len(row) > 2 else ""
+            tree.insert("", tk.END, values=(rank, term, frequency, df))
+
+    def export_csv(self):
+        output_path = filedialog.asksaveasfilename(
+            title="Save term frequency CSV",
+            defaultextension=".csv",
+        )
+        if not output_path:
+            return
+        with open(output_path, "w", encoding="utf-8", newline="") as out:
+            writer = csv.writer(out)
+            writer.writerow(["rank", "term", "frequency", "df_cases"])
+            for rank, row in enumerate(self.rows, start=1):
+                writer.writerow([rank, row[0], row[1], row[2] if len(row) > 2 else ""])
+
+
+class CollocateWindow(tk.Toplevel):
+    def __init__(self, parent, term, target_count, rows):
+        super().__init__(parent)
+        self.title(f"Collocates - {term}")
+        self.geometry("620x700")
+        self.rows = rows
+        self._build_ui(term, target_count)
+
+    def _build_ui(self, term, target_count):
+        toolbar = ttk.Frame(self, padding=8)
+        toolbar.pack(fill=tk.X)
+        ttk.Label(toolbar, text=f"{term}: {target_count} hits").pack(side=tk.LEFT)
+        columns = ("rank", "term", "frequency")
+        tree = ttk.Treeview(self, columns=columns, show="headings")
+        tree.heading("rank", text="#")
+        tree.heading("term", text="Collocate")
+        tree.heading("frequency", text="Frequency")
+        tree.column("rank", width=50, anchor=tk.CENTER)
+        tree.column("term", width=360, anchor=tk.W)
+        tree.column("frequency", width=120, anchor=tk.E)
+        tree.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        for rank, (term, frequency) in enumerate(self.rows, start=1):
+            tree.insert("", tk.END, values=(rank, term, frequency))
+
+
+class KeywordComparisonWindow(tk.Toplevel):
+    def __init__(self, parent, title, rows):
+        super().__init__(parent)
+        self.title(f"Subcorpus Keywords - {title}")
+        self.geometry("780x700")
+        self.rows = rows
+        self._build_ui(title)
+
+    def _build_ui(self, title):
+        toolbar = ttk.Frame(self, padding=8)
+        toolbar.pack(fill=tk.X)
+        ttk.Label(toolbar, text=title).pack(side=tk.LEFT)
+        columns = ("rank", "term", "focus", "reference", "ll", "ratio")
+        tree = ttk.Treeview(self, columns=columns, show="headings")
+        headings = {
+            "rank": "#",
+            "term": "Keyword",
+            "focus": "Focus",
+            "reference": "Reference",
+            "ll": "Log likelihood",
+            "ratio": "Ratio",
+        }
+        for column, text in headings.items():
+            tree.heading(column, text=text)
+        tree.column("rank", width=50, anchor=tk.CENTER)
+        tree.column("term", width=260, anchor=tk.W)
+        tree.column("focus", width=90, anchor=tk.E)
+        tree.column("reference", width=90, anchor=tk.E)
+        tree.column("ll", width=120, anchor=tk.E)
+        tree.column("ratio", width=90, anchor=tk.E)
+        tree.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        for rank, (term, focus, reference, score, ratio) in enumerate(self.rows, start=1):
+            tree.insert("", tk.END, values=(rank, term, focus, reference, f"{score:.3f}", f"{ratio:.3f}"))
+
+
+class TXTImportSettingsWindow(tk.Toplevel):
+    TAGS = ["H1", "H2", "H3", "H4", "H5"]
+
+    def __init__(self, parent, paths):
+        super().__init__(parent)
+        self.parent = parent
+        self.paths = [Path(path) for path in paths]
+        self.title("TXT Corpus Tags")
+        self.geometry("980x680")
+        self.body_vars = {}
+        self._build_ui()
+        self.refresh_sample()
+        self.transient(parent)
+        self.grab_set()
+
+    def _build_ui(self):
+        top = ttk.Frame(self, padding=10)
+        top.pack(fill=tk.X)
+        ttk.Label(top, text=f"{len(self.paths)} TXT file(s) selected").pack(side=tk.LEFT)
+
+        controls = ttk.Frame(self, padding=(10, 0, 10, 8))
+        controls.pack(fill=tk.X)
+        ttk.Label(controls, text="Date tag").grid(row=0, column=0, sticky=tk.W, padx=(0, 6), pady=4)
+        self.date_tag_var = tk.StringVar(value=DEFAULT_TXT_PARSE_SETTINGS["date_tag"])
+        ttk.Combobox(controls, textvariable=self.date_tag_var, values=self.TAGS, state="readonly", width=8).grid(
+            row=0, column=1, sticky=tk.W, pady=4
+        )
+        ttk.Label(controls, text="Title tag").grid(row=0, column=2, sticky=tk.W, padx=(20, 6), pady=4)
+        self.title_tag_var = tk.StringVar(value=DEFAULT_TXT_PARSE_SETTINGS["title_tag"])
+        ttk.Combobox(controls, textvariable=self.title_tag_var, values=self.TAGS, state="readonly", width=8).grid(
+            row=0, column=3, sticky=tk.W, pady=4
+        )
+
+        body_frame = ttk.LabelFrame(controls, text="Body tags", padding=6)
+        body_frame.grid(row=1, column=0, columnspan=4, sticky=tk.W, pady=(8, 0))
+        defaults = set(DEFAULT_TXT_PARSE_SETTINGS["body_tags"])
+        for index, tag in enumerate(self.TAGS):
+            var = tk.BooleanVar(value=tag in defaults)
+            self.body_vars[tag] = var
+            ttk.Checkbutton(body_frame, text=tag, variable=var, command=self.refresh_sample).grid(
+                row=0, column=index, sticky=tk.W, padx=(0, 12)
+            )
+        self.date_tag_var.trace_add("write", lambda *_args: self.refresh_sample())
+        self.title_tag_var.trace_add("write", lambda *_args: self.refresh_sample())
+
+        sample_frame = ttk.LabelFrame(self, text="Sample parsed documents", padding=8)
+        sample_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        columns = ("date", "title", "body")
+        self.sample_tree = ttk.Treeview(sample_frame, columns=columns, show="headings", height=8)
+        self.sample_tree.heading("date", text="Date")
+        self.sample_tree.heading("title", text="Title")
+        self.sample_tree.heading("body", text="Body sample")
+        self.sample_tree.column("date", width=100, anchor=tk.W)
+        self.sample_tree.column("title", width=300, anchor=tk.W)
+        self.sample_tree.column("body", width=520, anchor=tk.W)
+        sample_scroll = ttk.Scrollbar(sample_frame, orient=tk.VERTICAL, command=self.sample_tree.yview)
+        self.sample_tree.configure(yscrollcommand=sample_scroll.set)
+        self.sample_tree.grid(row=0, column=0, sticky="nsew")
+        sample_scroll.grid(row=0, column=1, sticky="ns")
+        sample_frame.rowconfigure(0, weight=1)
+        sample_frame.columnconfigure(0, weight=1)
+
+        raw_frame = ttk.LabelFrame(self, text="Loaded text sample", padding=8)
+        raw_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        self.raw_text = tk.Text(raw_frame, height=8, wrap=tk.WORD)
+        raw_scroll = ttk.Scrollbar(raw_frame, orient=tk.VERTICAL, command=self.raw_text.yview)
+        self.raw_text.configure(yscrollcommand=raw_scroll.set)
+        self.raw_text.grid(row=0, column=0, sticky="nsew")
+        raw_scroll.grid(row=0, column=1, sticky="ns")
+        raw_frame.rowconfigure(0, weight=1)
+        raw_frame.columnconfigure(0, weight=1)
+
+        actions = ttk.Frame(self, padding=(10, 0, 10, 10))
+        actions.pack(fill=tk.X)
+        ttk.Button(actions, text="Add TXT", command=self.apply).pack(side=tk.RIGHT)
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=(0, 6))
+
+    def settings(self):
+        return normalize_txt_parse_settings(
+            {
+                "date_tag": self.date_tag_var.get(),
+                "title_tag": self.title_tag_var.get(),
+                "body_tags": [tag for tag, var in self.body_vars.items() if var.get()],
+            }
+        )
+
+    def refresh_sample(self):
+        if not hasattr(self, "sample_tree"):
+            return
+        for item in self.sample_tree.get_children():
+            self.sample_tree.delete(item)
+        path = self.paths[0]
+        try:
+            samples = txt_corpus_samples(path, self.settings(), limit=8)
+            raw = Path(path).read_text(encoding="utf-8-sig", errors="replace")[:4000]
+        except Exception as exc:
+            samples = [{"date": "", "title": "Parse failed", "body": str(exc)}]
+            raw = ""
+        for sample in samples:
+            self.sample_tree.insert("", tk.END, values=(sample["date"], sample["title"], sample["body"]))
+        self.raw_text.delete("1.0", tk.END)
+        self.raw_text.insert("1.0", raw)
+
+    def apply(self):
+        settings = self.settings()
+        if not settings["body_tags"]:
+            messagebox.showwarning("No body tags", "Select at least one body tag.", parent=self)
+            return
+        self.parent.add_txt_paths_with_settings(self.paths, settings)
+        self.destroy()
+
+
+class MetadataWindow(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.parent = parent
+        self.title("Metadata Management")
+        self.geometry("900x620")
+        self.rows = []
+        self.selected_key = None
+        self._build_ui()
+        self.refresh()
+
+    def _build_ui(self):
+        main = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
+        main.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+
+        table_frame = ttk.Frame(main)
+        main.add(table_frame, weight=3)
+
+        columns = ("filename", "date", "title", "author", "pages", "body")
+        self.tree = ttk.Treeview(table_frame, columns=columns, show="headings")
+        self.tree.heading("filename", text="Filename")
+        self.tree.heading("date", text="Date")
+        self.tree.heading("title", text="Publication name")
+        self.tree.heading("author", text="Author")
+        self.tree.heading("pages", text="Indexed pages")
+        self.tree.heading("body", text="Body")
+        self.tree.column("filename", width=210, anchor=tk.W)
+        self.tree.column("date", width=80, anchor=tk.W)
+        self.tree.column("title", width=260, anchor=tk.W)
+        self.tree.column("author", width=180, anchor=tk.W)
+        self.tree.column("pages", width=90, anchor=tk.E)
+        self.tree.column("body", width=300, anchor=tk.W)
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+
+        scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        table_frame.rowconfigure(0, weight=1)
+        table_frame.columnconfigure(0, weight=1)
+
+        edit_frame = ttk.Frame(main, padding=10)
+        main.add(edit_frame, weight=2)
+
+        ttk.Label(edit_frame, text="Publication name").pack(anchor=tk.W)
+        self.title_var = tk.StringVar()
+        ttk.Entry(edit_frame, textvariable=self.title_var).pack(fill=tk.X, pady=(4, 12))
+
+        ttk.Label(edit_frame, text="Author").pack(anchor=tk.W)
+        self.author_var = tk.StringVar()
+        ttk.Entry(edit_frame, textvariable=self.author_var).pack(fill=tk.X, pady=(4, 12))
+
+        ttk.Label(edit_frame, text="Date").pack(anchor=tk.W)
+        self.date_var = tk.StringVar()
+        ttk.Entry(edit_frame, textvariable=self.date_var, state="readonly").pack(fill=tk.X, pady=(4, 12))
+
+        ttk.Label(edit_frame, text="Body preview").pack(anchor=tk.W)
+        self.body_text = tk.Text(edit_frame, height=8, wrap=tk.WORD)
+        self.body_text.pack(fill=tk.BOTH, expand=True, pady=(4, 12))
+
+        ttk.Button(edit_frame, text="Apply to Document", command=self.apply_metadata).pack(anchor=tk.W)
+        ttk.Button(edit_frame, text="Refresh", command=self.refresh).pack(anchor=tk.W, pady=(8, 0))
+
+        self.status_var = tk.StringVar(value="")
+        ttk.Label(edit_frame, textvariable=self.status_var, wraplength=320).pack(fill=tk.X, pady=(16, 0))
+
+    def refresh(self):
+        self.rows = self.parent.document_metadata_rows()
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for index, row in enumerate(self.rows):
+            self.tree.insert(
+                "",
+                tk.END,
+                iid=str(index),
+                values=(row["filename"], row["date"], row["title"], row["author"], row["pages"], row["body_preview"]),
+            )
+
+    def on_select(self, _event=None):
+        selection = self.tree.selection()
+        if not selection:
+            return
+        row = self.rows[int(selection[0])]
+        self.selected_key = row["metadata_key"]
+        self.title_var.set(row["title"])
+        self.author_var.set(row["author"])
+        self.date_var.set(row["date"])
+        self.body_text.delete("1.0", tk.END)
+        self.body_text.insert("1.0", row["body_preview"])
+        self.status_var.set(row["filename"])
+
+    def apply_metadata(self):
+        if not self.selected_key:
+            messagebox.showwarning("No document selected", "Select a document first.", parent=self)
+            return
+        updated = self.parent.set_document_metadata(
+            self.selected_key,
+            self.title_var.get(),
+            self.author_var.get(),
+        )
+        self.refresh()
+        self.status_var.set(f"Updated {updated} indexed pages.")
+
+
+class CompoundCandidateWindow(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.parent = parent
+        self.title("Compound Candidates")
+        self.geometry("980x680")
+        self.candidates = []
+        self.item_indexes = {}
+        self.pos_vars = {}
+        self._build_ui()
+        self.refresh_candidates()
+
+    def _build_ui(self):
+        controls = ttk.Frame(self, padding=8)
+        controls.pack(fill=tk.X)
+
+        ttk.Label(controls, text="Min count").pack(side=tk.LEFT)
+        self.min_count_var = tk.IntVar(value=2)
+        ttk.Spinbox(controls, from_=1, to=100, increment=1, textvariable=self.min_count_var, width=5).pack(
+            side=tk.LEFT,
+            padx=(6, 12),
+        )
+
+        ttk.Label(controls, text="Limit").pack(side=tk.LEFT)
+        self.limit_var = tk.IntVar(value=200)
+        ttk.Spinbox(controls, from_=20, to=2000, increment=20, textvariable=self.limit_var, width=6).pack(
+            side=tk.LEFT,
+            padx=(6, 12),
+        )
+
+        ttk.Button(controls, text="Refresh", command=self.refresh_candidates).pack(side=tk.LEFT)
+        ttk.Button(controls, text="Add Selected to Join Words", command=self.add_selected).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(controls, text="Add All Visible", command=self.add_all).pack(side=tk.LEFT, padx=(6, 0))
+
+        pos_frame = ttk.LabelFrame(self, text="Word types", padding=8)
+        pos_frame.pack(fill=tk.X, padx=8, pady=(0, 8))
+        selected = {"Noun", "Proper noun", "Verb", "Adjective"}
+        for index, pos in enumerate(POS_CATEGORIES):
+            var = tk.BooleanVar(value=pos in selected)
+            self.pos_vars[pos] = var
+            ttk.Checkbutton(pos_frame, text=pos, variable=var).grid(
+                row=index // 5,
+                column=index % 5,
+                sticky=tk.W,
+                padx=(0, 14),
+                pady=2,
+            )
+
+        columns = ("joined", "parts", "count", "score", "left_count", "right_count")
+        self.tree = ttk.Treeview(self, columns=columns, show="headings", selectmode="extended")
+        self.tree.heading("joined", text="Compound")
+        self.tree.heading("parts", text="Join rule parts")
+        self.tree.heading("count", text="Pair count")
+        self.tree.heading("score", text="Association")
+        self.tree.heading("left_count", text="Left freq")
+        self.tree.heading("right_count", text="Right freq")
+        self.tree.column("joined", width=220, anchor=tk.W)
+        self.tree.column("parts", width=260, anchor=tk.W)
+        self.tree.column("count", width=90, anchor=tk.E)
+        self.tree.column("score", width=100, anchor=tk.E)
+        self.tree.column("left_count", width=90, anchor=tk.E)
+        self.tree.column("right_count", width=90, anchor=tk.E)
+
+        scroll = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 8))
+        scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 8), pady=(0, 8))
+
+    def selected_pos(self):
+        return [pos for pos, var in self.pos_vars.items() if var.get()]
+
+    def refresh_candidates(self):
+        pos_filter = self.selected_pos()
+        if not pos_filter:
+            messagebox.showwarning("No word types", "Select at least one word type.", parent=self)
+            return
+        try:
+            self.candidates = compound_candidates(
+                self.parent.pages,
+                limit=max(1, int(self.limit_var.get())),
+                min_count=max(1, int(self.min_count_var.get())),
+                pos_filter=pos_filter,
+                excluded_words=self.parent.exclude_words,
+            )
+        except RuntimeError as exc:
+            messagebox.showerror("Tokenizer unavailable", str(exc), parent=self)
+            return
+
+        self.item_indexes = {}
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for index, candidate in enumerate(self.candidates):
+            item_id = self.tree.insert(
+                "",
+                tk.END,
+                values=(
+                    candidate.joined,
+                    " ".join(candidate.parts),
+                    candidate.count,
+                    f"{candidate.score:.3f}",
+                    candidate.left_count,
+                    candidate.right_count,
+                ),
+            )
+            self.item_indexes[item_id] = index
+
+    def selected_candidates(self):
+        selected = []
+        for item in self.tree.selection():
+            index = self.item_indexes.get(item)
+            if index is not None:
+                selected.append(self.candidates[index])
+        return selected
+
+    def add_selected(self):
+        candidates = self.selected_candidates()
+        if not candidates:
+            messagebox.showwarning("No candidates selected", "Select one or more candidate rows.", parent=self)
+            return
+        self.parent.add_join_rules(candidates)
+
+    def add_all(self):
+        if not self.candidates:
+            messagebox.showwarning("No candidates", "Refresh candidates first.", parent=self)
+            return
+        self.parent.add_join_rules(self.candidates)
+
+
+class CrossrefWindow(tk.Toplevel):
+    def __init__(self, parent, totals, per_document, examples):
+        super().__init__(parent)
+        self.title("Crossref")
+        self.geometry("1000x720")
+        self.totals = totals
+        self.per_document = per_document
+        self.examples = examples
+        self._build_ui()
+
+    def _build_ui(self):
+        toolbar = ttk.Frame(self, padding=8)
+        toolbar.pack(fill=tk.X)
+        ttk.Label(toolbar, text="Citation name frequencies from reference sections").pack(side=tk.LEFT)
+        ttk.Button(toolbar, text="Export CSV", command=self.export_csv).pack(side=tk.RIGHT)
+
+        notebook = ttk.Notebook(self)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+
+        totals_frame = ttk.Frame(notebook)
+        docs_frame = ttk.Frame(notebook)
+        examples_frame = ttk.Frame(notebook)
+        notebook.add(totals_frame, text="Totals")
+        notebook.add(docs_frame, text="Per Document")
+        notebook.add(examples_frame, text="Examples")
+
+        self.total_tree = ttk.Treeview(totals_frame, columns=("name", "frequency"), show="headings")
+        self.total_tree.heading("name", text="Name")
+        self.total_tree.heading("frequency", text="Frequency")
+        self.total_tree.column("name", width=360, anchor=tk.W)
+        self.total_tree.column("frequency", width=120, anchor=tk.E)
+        self.total_tree.pack(fill=tk.BOTH, expand=True)
+        for name, count in self.totals.most_common():
+            self.total_tree.insert("", tk.END, values=(name, count))
+
+        doc_columns = ("document", "name", "frequency")
+        self.doc_tree = ttk.Treeview(docs_frame, columns=doc_columns, show="headings")
+        self.doc_tree.heading("document", text="Document")
+        self.doc_tree.heading("name", text="Name")
+        self.doc_tree.heading("frequency", text="Frequency")
+        self.doc_tree.column("document", width=360, anchor=tk.W)
+        self.doc_tree.column("name", width=260, anchor=tk.W)
+        self.doc_tree.column("frequency", width=100, anchor=tk.E)
+        self.doc_tree.pack(fill=tk.BOTH, expand=True)
+        for document in sorted(self.per_document):
+            for name, count in self.per_document[document].most_common():
+                self.doc_tree.insert("", tk.END, values=(document, name, count))
+
+        example_columns = ("name", "example")
+        self.example_tree = ttk.Treeview(examples_frame, columns=example_columns, show="headings")
+        self.example_tree.heading("name", text="Name")
+        self.example_tree.heading("example", text="Reference snippet")
+        self.example_tree.column("name", width=220, anchor=tk.W)
+        self.example_tree.column("example", width=700, anchor=tk.W)
+        self.example_tree.pack(fill=tk.BOTH, expand=True)
+        for name in sorted(self.examples):
+            for example in self.examples[name]:
+                self.example_tree.insert("", tk.END, values=(name, example))
+
+    def export_csv(self):
+        output_path = filedialog.asksaveasfilename(title="Save Crossref CSV", defaultextension=".csv")
+        if not output_path:
+            return
+        with open(output_path, "w", encoding="utf-8", newline="") as out:
+            writer = csv.writer(out)
+            writer.writerow(["section", "document", "name", "frequency", "example"])
+            for name, count in self.totals.most_common():
+                writer.writerow(["total", "", name, count, ""])
+            for document in sorted(self.per_document):
+                for name, count in self.per_document[document].most_common():
+                    writer.writerow(["document", document, name, count, ""])
+            for name in sorted(self.examples):
+                for example in self.examples[name]:
+                    writer.writerow(["example", "", name, "", example])
+
+
+class TermFrequencySettingsWindow(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.parent = parent
+        self.title("Term Frequency Settings")
+        self.geometry("620x460")
+        self.pos_vars = {}
+        self._build_ui()
+        self.transient(parent)
+        self.grab_set()
+
+    def _build_ui(self):
+        outer = ttk.Frame(self, padding=12)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        grid = ttk.Frame(outer)
+        grid.pack(fill=tk.X)
+
+        ttk.Label(grid, text="Analyze level").grid(row=0, column=0, sticky=tk.W, pady=4)
+        self.analysis_level_var = tk.StringVar(value=self.parent.analysis_level_var.get())
+        ttk.Combobox(
+            grid,
+            textvariable=self.analysis_level_var,
+            values=["Corpus", "Selected document"],
+            state="readonly",
+            width=22,
+        ).grid(row=0, column=1, sticky=tk.W, pady=4)
+
+        ttk.Label(grid, text="Top terms").grid(row=1, column=0, sticky=tk.W, pady=4)
+        self.top_terms_var = tk.IntVar(value=self.parent.top_terms_var.get())
+        ttk.Spinbox(
+            grid,
+            from_=10,
+            to=1000,
+            increment=10,
+            textvariable=self.top_terms_var,
+            width=10,
+        ).grid(row=1, column=1, sticky=tk.W, pady=4)
+
+        ttk.Label(grid, text="Analysis unit").grid(row=2, column=0, sticky=tk.W, pady=4)
+        self.analysis_unit_var = tk.StringVar(value=self.parent.analysis_unit_var.get())
+        ttk.Combobox(
+            grid,
+            textvariable=self.analysis_unit_var,
+            values=ANALYSIS_UNIT_TYPES,
+            state="readonly",
+            width=22,
+        ).grid(row=2, column=1, sticky=tk.W, pady=4)
+
+        ttk.Label(grid, text="Frequency mode").grid(row=3, column=0, sticky=tk.W, pady=4)
+        self.frequency_mode_var = tk.StringVar(value=self.parent.frequency_mode_var.get())
+        ttk.Combobox(
+            grid,
+            textvariable=self.frequency_mode_var,
+            values=["Term frequency", "Document/unit frequency", "By POS"],
+            state="readonly",
+            width=22,
+        ).grid(row=3, column=1, sticky=tk.W, pady=4)
+        self.all_words_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(grid, text="All extracted words", variable=self.all_words_var).grid(row=4, column=1, sticky=tk.W, pady=4)
+        self.content_words_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(grid, text="Content words only", variable=self.content_words_var, command=self.select_content_from_toggle).grid(
+            row=5, column=1, sticky=tk.W, pady=4
+        )
+
+        pos_frame = ttk.LabelFrame(outer, text="Word types from tokenizer", padding=10)
+        pos_frame.pack(fill=tk.BOTH, expand=True, pady=(12, 8))
+        selected = set(self.parent.termfreq_pos_filter or DEFAULT_TERM_FREQUENCY_POS)
+        for index, pos in enumerate(POS_CATEGORIES):
+            var = tk.BooleanVar(value=pos in selected)
+            self.pos_vars[pos] = var
+            ttk.Checkbutton(pos_frame, text=pos, variable=var).grid(
+                row=index // 3,
+                column=index % 3,
+                sticky=tk.W,
+                padx=(0, 18),
+                pady=3,
+            )
+
+        pos_buttons = ttk.Frame(outer)
+        pos_buttons.pack(fill=tk.X)
+        ttk.Button(pos_buttons, text="Content Words", command=self.select_content_pos).pack(side=tk.LEFT)
+        ttk.Button(pos_buttons, text="All", command=self.select_all_pos).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(pos_buttons, text="None", command=self.clear_pos).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(pos_buttons, text="Top 150", command=lambda: self.top_terms_var.set(150)).pack(side=tk.LEFT, padx=(6, 0))
+
+        actions = ttk.Frame(outer)
+        actions.pack(fill=tk.X, pady=(12, 0))
+        ttk.Button(actions, text="Show Frequency", command=self.show_frequency).pack(side=tk.RIGHT)
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=(0, 6))
+
+    def select_content_pos(self):
+        selected = set(DEFAULT_TERM_FREQUENCY_POS)
+        for pos, var in self.pos_vars.items():
+            var.set(pos in selected)
+
+    def select_all_pos(self):
+        for var in self.pos_vars.values():
+            var.set(True)
+
+    def clear_pos(self):
+        for var in self.pos_vars.values():
+            var.set(False)
+
+    def settings(self):
+        return {
+            "analysis_level": self.analysis_level_var.get(),
+            "analysis_unit": self.analysis_unit_var.get(),
+            "frequency_mode": self.frequency_mode_var.get(),
+            "all_words": self.all_words_var.get(),
+            "top_terms": int(self.top_terms_var.get()),
+            "pos_filter": [pos for pos, var in self.pos_vars.items() if var.get()],
+        }
+
+    def select_content_from_toggle(self):
+        if self.content_words_var.get():
+            self.select_content_pos()
+
+    def show_frequency(self):
+        settings = self.settings()
+        if not settings["pos_filter"]:
+            messagebox.showwarning("No word types", "Select at least one tokenizer word type.", parent=self)
+            return
+        self.destroy()
+        self.parent.build_term_frequency(settings)
+
+
+class CooccurrenceSettingsWindow(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.parent = parent
+        self.title("Co-occurrence Settings")
+        self.geometry("760x640")
+        self.resizable(True, True)
+        self.pos_vars = {}
+        self._build_ui()
+        self.transient(parent)
+        self.grab_set()
+
+    def _build_ui(self):
+        outer = ttk.Frame(self, padding=12)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        grid = ttk.Frame(outer)
+        grid.pack(fill=tk.X)
+
+        ttk.Label(grid, text="Analyze level").grid(row=0, column=0, sticky=tk.W, pady=4)
+        self.analysis_level_var = tk.StringVar(value=self.parent.analysis_level_var.get())
+        ttk.Combobox(
+            grid,
+            textvariable=self.analysis_level_var,
+            values=["Corpus", "Selected document"],
+            state="readonly",
+            width=22,
+        ).grid(row=0, column=1, sticky=tk.W, pady=4)
+
+        ttk.Label(grid, text="Metric").grid(row=1, column=0, sticky=tk.W, pady=4)
+        self.metric_var = tk.StringVar(value=self.parent.cooc_metric_var.get())
+        ttk.Combobox(
+            grid,
+            textvariable=self.metric_var,
+            values=["Jaccard", "Dice", "Cosine", "PMI", "Normalized PMI"],
+            state="readonly",
+            width=22,
+        ).grid(row=1, column=1, sticky=tk.W, pady=4)
+
+        ttk.Label(grid, text="Co-occurrence unit").grid(row=2, column=0, sticky=tk.W, pady=4)
+        self.unit_var = tk.StringVar(value=self.parent.cooc_unit_var.get())
+        ttk.Combobox(
+            grid,
+            textvariable=self.unit_var,
+            values=["Sliding window"] + ANALYSIS_UNIT_TYPES,
+            state="readonly",
+            width=22,
+        ).grid(row=2, column=1, sticky=tk.W, pady=4)
+
+        numeric_specs = [
+            ("Top terms", "top_terms", self.parent.top_terms_var.get(), 10, 500, 10),
+            ("Visible edges", "top_edges", self.parent.top_edges_var.get(), 10, 2000, 10),
+            ("Min score", "min_score", self.parent.min_jaccard_var.get(), -10.0, 10.0, 0.01),
+            ("Min co-occurrences", "min_cooccurrences", self.parent.min_cooc_var.get(), 1, 100, 1),
+            ("Min term frequency", "min_term_count", self.parent.min_term_count_var.get(), 1, 500, 1),
+            ("Max term coverage %", "max_term_percent", self.parent.max_term_percent_var.get(), 1.0, 100.0, 5.0),
+            ("Window size", "window_size", self.parent.cooc_window_var.get(), 20, 1000, 20),
+        ]
+        self.numeric_vars = {}
+        for row, (label, key, value, from_value, to_value, increment) in enumerate(numeric_specs, start=3):
+            ttk.Label(grid, text=label).grid(row=row, column=0, sticky=tk.W, pady=4)
+            var = tk.DoubleVar(value=value) if isinstance(value, float) else tk.IntVar(value=value)
+            self.numeric_vars[key] = var
+            ttk.Spinbox(
+                grid,
+                from_=from_value,
+                to=to_value,
+                increment=increment,
+                textvariable=var,
+                width=10,
+            ).grid(row=row, column=1, sticky=tk.W, pady=4)
+
+        grid.columnconfigure(1, weight=1)
+
+        pos_frame = ttk.LabelFrame(outer, text="Word types from tokenizer", padding=10)
+        pos_frame.pack(fill=tk.BOTH, expand=True, pady=(12, 8))
+        selected = set(self.parent.cooc_pos_filter or DEFAULT_COOCCURRENCE_POS)
+        for index, pos in enumerate(POS_CATEGORIES):
+            var = tk.BooleanVar(value=pos in selected)
+            self.pos_vars[pos] = var
+            ttk.Checkbutton(pos_frame, text=pos, variable=var).grid(
+                row=index // 3,
+                column=index % 3,
+                sticky=tk.W,
+                padx=(0, 18),
+                pady=3,
+            )
+
+        pos_buttons = ttk.Frame(outer)
+        pos_buttons.pack(fill=tk.X)
+        ttk.Button(pos_buttons, text="Content Words", command=self.select_content_pos).pack(side=tk.LEFT)
+        ttk.Button(pos_buttons, text="All", command=self.select_all_pos).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(pos_buttons, text="None", command=self.clear_pos).pack(side=tk.LEFT, padx=(6, 0))
+
+        actions = ttk.Frame(outer)
+        actions.pack(fill=tk.X, pady=(12, 0))
+        ttk.Button(actions, text="Create Network", command=self.create_network).pack(side=tk.RIGHT)
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=(0, 6))
+
+    def select_content_pos(self):
+        selected = set(DEFAULT_COOCCURRENCE_POS)
+        for pos, var in self.pos_vars.items():
+            var.set(pos in selected)
+
+    def select_all_pos(self):
+        for var in self.pos_vars.values():
+            var.set(True)
+
+    def clear_pos(self):
+        for var in self.pos_vars.values():
+            var.set(False)
+
+    def settings(self):
+        pos_filter = [pos for pos, var in self.pos_vars.items() if var.get()]
+        return {
+            "analysis_level": self.analysis_level_var.get(),
+            "metric": self.metric_var.get(),
+            "unit": self.unit_var.get(),
+            "top_terms": int(self.numeric_vars["top_terms"].get()),
+            "top_edges": int(self.numeric_vars["top_edges"].get()),
+            "min_score": float(self.numeric_vars["min_score"].get()),
+            "min_cooccurrences": int(self.numeric_vars["min_cooccurrences"].get()),
+            "min_term_count": int(self.numeric_vars["min_term_count"].get()),
+            "max_term_percent": float(self.numeric_vars["max_term_percent"].get()),
+            "window_size": int(self.numeric_vars["window_size"].get()),
+            "pos_filter": pos_filter,
+        }
+
+    def create_network(self):
+        settings = self.settings()
+        if not settings["pos_filter"]:
+            messagebox.showwarning("No word types", "Select at least one tokenizer word type.", parent=self)
+            return
+        self.destroy()
+        self.parent.build_cooccurrence_network(settings)
+
+
+class CodeFrequencyWindow(tk.Toplevel):
+    def __init__(self, parent, title, totals, per_document, code_names):
+        super().__init__(parent)
+        self.title(f"Code Frequency - {title}")
+        self.geometry("900x700")
+        self.totals = totals
+        self.per_document = per_document
+        self.code_names = code_names
+        self._build_ui(title)
+
+    def _build_ui(self, title):
+        toolbar = ttk.Frame(self, padding=8)
+        toolbar.pack(fill=tk.X)
+        ttk.Label(toolbar, text=title).pack(side=tk.LEFT)
+        ttk.Button(toolbar, text="Export Totals CSV", command=self.export_totals_csv).pack(side=tk.RIGHT)
+        ttk.Button(toolbar, text="Export Per Document CSV", command=self.export_per_document_csv).pack(
+            side=tk.RIGHT,
+            padx=(0, 6),
+        )
+
+        notebook = ttk.Notebook(self)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+
+        totals_frame = ttk.Frame(notebook)
+        docs_frame = ttk.Frame(notebook)
+        notebook.add(totals_frame, text="Total hits by code")
+        notebook.add(docs_frame, text="Hits per document")
+
+        self.total_tree = ttk.Treeview(totals_frame, columns=("code", "hits"), show="headings")
+        self.total_tree.heading("code", text="Code")
+        self.total_tree.heading("hits", text="Total hits")
+        self.total_tree.column("code", width=420, anchor=tk.W)
+        self.total_tree.column("hits", width=120, anchor=tk.E)
+        self.total_tree.pack(fill=tk.BOTH, expand=True)
+        for code, count in self.totals.most_common():
+            self.total_tree.insert("", tk.END, values=(code, count))
+
+        columns = ["document"] + self.code_names
+        self.doc_tree = ttk.Treeview(docs_frame, columns=columns, show="headings")
+        self.doc_tree.heading("document", text="Document")
+        self.doc_tree.column("document", width=280, anchor=tk.W)
+        for code in self.code_names:
+            self.doc_tree.heading(code, text=code)
+            self.doc_tree.column(code, width=110, anchor=tk.E)
+
+        y_scroll = ttk.Scrollbar(docs_frame, orient=tk.VERTICAL, command=self.doc_tree.yview)
+        x_scroll = ttk.Scrollbar(docs_frame, orient=tk.HORIZONTAL, command=self.doc_tree.xview)
+        self.doc_tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+        self.doc_tree.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        docs_frame.rowconfigure(0, weight=1)
+        docs_frame.columnconfigure(0, weight=1)
+
+        for document in sorted(self.per_document):
+            counts = self.per_document[document]
+            self.doc_tree.insert("", tk.END, values=[document] + [counts[code] for code in self.code_names])
+
+    def export_totals_csv(self):
+        output_path = filedialog.asksaveasfilename(title="Save code totals CSV", defaultextension=".csv")
+        if not output_path:
+            return
+        with open(output_path, "w", encoding="utf-8", newline="") as out:
+            writer = csv.writer(out)
+            writer.writerow(["code", "total_hits"])
+            for code in self.code_names:
+                writer.writerow([code, self.totals[code]])
+
+    def export_per_document_csv(self):
+        output_path = filedialog.asksaveasfilename(title="Save per-document code CSV", defaultextension=".csv")
+        if not output_path:
+            return
+        with open(output_path, "w", encoding="utf-8", newline="") as out:
+            writer = csv.writer(out)
+            writer.writerow(["document"] + self.code_names)
+            for document in sorted(self.per_document):
+                counts = self.per_document[document]
+                writer.writerow([document] + [counts[code] for code in self.code_names])
+
+
+class CooccurrenceWindow(tk.Toplevel):
+    PALETTE = ["#4e79a7", "#f28e2b", "#59a14f", "#e15759", "#b07aa1", "#76b7b2", "#edc949", "#9c755f"]
+
+    def __init__(self, parent, title, pages, edges, node_weights, metadata, min_score):
+        super().__init__(parent)
+        self.title(f"{metadata['metric']} Co-occurrence - {title}")
+        self.geometry("1200x760")
+        self.pages = pages
+        self.edges = edges
+        self.node_weights = node_weights
+        self.metadata = metadata
+        self.min_score = min_score
+        self.edge_item_ids = {}
+        self.mst_only_var = tk.BooleanVar(value=False)
+        self._build_ui(title)
+
+    def _build_ui(self, title):
+        toolbar = ttk.Frame(self, padding=8)
+        toolbar.pack(fill=tk.X)
+        ttk.Label(
+            toolbar,
+            text=(
+                f"{title} - {self.metadata['metric']} >= {self.min_score:.2f}; "
+                f"{self.metadata['unit']} units: {self.metadata['unit_count']}"
+            ),
+        ).pack(side=tk.LEFT)
+        ttk.Checkbutton(
+            toolbar,
+            text="Minimum spanning tree only",
+            variable=self.mst_only_var,
+            command=self.refresh_edge_view,
+        ).pack(side=tk.LEFT, padx=(12, 0))
+        ttk.Button(toolbar, text="Export GraphML", command=self.export_graphml).pack(side=tk.RIGHT)
+        ttk.Button(toolbar, text="Export CSV", command=self.export_csv).pack(side=tk.RIGHT, padx=(0, 6))
+
+        main = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
+        main.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+
+        canvas_frame = ttk.Frame(main)
+        main.add(canvas_frame, weight=3)
+        self.canvas = tk.Canvas(canvas_frame, background="white")
+        self.canvas.pack(fill=tk.BOTH, expand=True)
+        self.canvas.bind("<Configure>", lambda _event: self.draw_network())
+
+        table_frame = ttk.Frame(main)
+        main.add(table_frame, weight=2)
+
+        columns = ("term_a", "term_b", "score", "cooccurrences")
+        self.tree = ttk.Treeview(table_frame, columns=columns, show="headings")
+        self.tree.heading("term_a", text="Term A")
+        self.tree.heading("term_b", text="Term B")
+        self.tree.heading("score", text=self.metadata["metric"])
+        self.tree.heading("cooccurrences", text="Co-units")
+        self.tree.column("term_a", width=180, anchor=tk.W)
+        self.tree.column("term_b", width=180, anchor=tk.W)
+        self.tree.column("score", width=80, anchor=tk.E)
+        self.tree.column("cooccurrences", width=80, anchor=tk.E)
+        self.tree.bind("<Double-1>", self.show_selected_edge_examples)
+
+        scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.refresh_edge_table()
+
+        self.after(100, self.draw_network)
+
+    def visible_edges(self):
+        if not self.mst_only_var.get() or len(self.edges) <= 1:
+            return self.edges
+
+        visible_nodes = {term for term, _weight in Counter(self.node_weights).most_common(40)}
+        candidates = [edge for edge in self.edges if edge.left in visible_nodes and edge.right in visible_nodes]
+        if len(candidates) <= 1:
+            return candidates
+
+        if nx is not None:
+            graph = nx.Graph()
+            max_score = max(edge.score for edge in candidates)
+            for edge in candidates:
+                graph.add_edge(
+                    edge.left,
+                    edge.right,
+                    distance=(max_score - edge.score) + 0.000001,
+                    score=edge.score,
+                )
+            tree = nx.minimum_spanning_tree(graph, weight="distance")
+            keep = {tuple(sorted((left, right))) for left, right in tree.edges()}
+            return [edge for edge in candidates if tuple(sorted((edge.left, edge.right))) in keep]
+
+        parent = {}
+
+        def find(node):
+            parent.setdefault(node, node)
+            while parent[node] != node:
+                parent[node] = parent[parent[node]]
+                node = parent[node]
+            return node
+
+        kept = []
+        for edge in sorted(candidates, key=lambda item: item.score, reverse=True):
+            left_root = find(edge.left)
+            right_root = find(edge.right)
+            if left_root == right_root:
+                continue
+            parent[right_root] = left_root
+            kept.append(edge)
+        return kept
+
+    def refresh_edge_table(self):
+        self.edge_item_ids = {}
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        edge_indexes = {id(edge): index for index, edge in enumerate(self.edges)}
+        for edge in self.visible_edges():
+            item_id = self.tree.insert(
+                "",
+                tk.END,
+                values=(edge.left, edge.right, f"{edge.score:.3f}", edge.count),
+            )
+            self.edge_item_ids[item_id] = edge_indexes[id(edge)]
+
+    def refresh_edge_view(self):
+        self.refresh_edge_table()
+        self.draw_network()
+
+    def graph(self, edges=None):
+        edges = self.visible_edges() if edges is None else edges
+        graph = nx.Graph() if nx is not None else defaultdict(set)
+        if nx is not None:
+            for node, weight in self.node_weights.items():
+                graph.add_node(node, weight=weight)
+            for edge in edges:
+                graph.add_edge(edge.left, edge.right, weight=edge.score, count=edge.count)
+            return graph
+
+        graph = defaultdict(set)
+        for edge in edges:
+            graph[edge.left].add(edge.right)
+            graph[edge.right].add(edge.left)
+        return graph
+
+    def community_colors(self, nodes, edges):
+        colors = {}
+        if nx is not None:
+            graph = self.graph(edges)
+            try:
+                communities = nx.algorithms.community.greedy_modularity_communities(graph, weight="weight")
+            except Exception:
+                communities = nx.connected_components(graph)
+            for index, community in enumerate(communities):
+                color = self.PALETTE[index % len(self.PALETTE)]
+                for node in community:
+                    colors[node] = color
+            return colors
+
+        graph = self.graph(edges)
+        for component_index, node in enumerate(nodes):
+            if node in colors:
+                continue
+            color = self.PALETTE[component_index % len(self.PALETTE)]
+            stack = [node]
+            while stack:
+                current = stack.pop()
+                if current in colors:
+                    continue
+                colors[current] = color
+                stack.extend(graph[current] - set(colors))
+        return colors
+
+    def layout_positions(self, nodes, edges, width, height):
+        if nx is not None and edges:
+            graph = self.graph(edges)
+            try:
+                graph = graph.subgraph(nodes).copy()
+                k = max(0.35, 1.8 / math.sqrt(max(len(nodes), 1)))
+                raw_positions = nx.spring_layout(
+                    graph,
+                    weight="weight",
+                    seed=42,
+                    iterations=220,
+                    k=k,
+                    scale=2.4,
+                )
+                xs = [pos[0] for pos in raw_positions.values()]
+                ys = [pos[1] for pos in raw_positions.values()]
+                min_x, max_x = min(xs), max(xs)
+                min_y, max_y = min(ys), max(ys)
+                pad = 130
+                positions = {}
+                for node in nodes:
+                    x, y = raw_positions[node]
+                    x_norm = 0.5 if max_x == min_x else (x - min_x) / (max_x - min_x)
+                    y_norm = 0.5 if max_y == min_y else (y - min_y) / (max_y - min_y)
+                    positions[node] = (pad + x_norm * (width - 2 * pad), pad + y_norm * (height - 2 * pad))
+                return self.relax_positions(positions, width, height, pad)
+            except Exception:
+                pass
+
+        center_x = width / 2
+        center_y = height / 2
+        radius = min(width, height) * 0.38
+        positions = {
+            node: (
+                center_x + math.cos((2 * math.pi * index) / max(len(nodes), 1)) * radius,
+                center_y + math.sin((2 * math.pi * index) / max(len(nodes), 1)) * radius,
+            )
+            for index, node in enumerate(nodes)
+        }
+        return self.relax_positions(positions, width, height, 90)
+
+    def relax_positions(self, positions, width, height, pad):
+        if len(positions) < 2:
+            return positions
+        positions = dict(positions)
+        nodes = list(positions)
+        min_distances = {node: 42 + min(90, len(node) * 4) for node in nodes}
+        for _iteration in range(80):
+            moved = False
+            for index, left in enumerate(nodes):
+                x1, y1 = positions[left]
+                for right in nodes[index + 1 :]:
+                    x2, y2 = positions[right]
+                    dx = x2 - x1
+                    dy = y2 - y1
+                    distance = math.hypot(dx, dy) or 0.01
+                    required = (min_distances[left] + min_distances[right]) * 0.42
+                    if distance >= required:
+                        continue
+                    push = (required - distance) / 2
+                    ux = dx / distance
+                    uy = dy / distance
+                    x1 -= ux * push
+                    y1 -= uy * push
+                    x2 += ux * push
+                    y2 += uy * push
+                    positions[left] = (min(max(x1, pad), width - pad), min(max(y1, pad), height - pad))
+                    positions[right] = (min(max(x2, pad), width - pad), min(max(y2, pad), height - pad))
+                    moved = True
+            if not moved:
+                break
+        return positions
+
+    def draw_network(self):
+        self.canvas.delete("all")
+        edges = self.visible_edges()
+        if not edges:
+            self.canvas.create_text(20, 20, anchor=tk.NW, text="No co-occurrences found.")
+            return
+
+        width = max(self.canvas.winfo_width(), 600)
+        height = max(self.canvas.winfo_height(), 500)
+
+        graph_nodes = {term for edge in edges for term in (edge.left, edge.right)}
+        nodes = [term for term, _weight in Counter(self.node_weights).most_common(40) if term in graph_nodes]
+        node_colors = self.community_colors(nodes, edges)
+        positions = self.layout_positions(nodes, edges, width, height)
+
+        visible = set(nodes)
+        max_score = max((edge.score for edge in edges), default=1)
+        min_score = min((edge.score for edge in edges), default=0)
+        for edge in edges:
+            if edge.left not in visible or edge.right not in visible:
+                continue
+            x1, y1 = positions[edge.left]
+            x2, y2 = positions[edge.right]
+            if max_score == min_score:
+                edge_strength = 1
+            else:
+                edge_strength = (edge.score - min_score) / (max_score - min_score)
+            width_px = 1 + edge_strength * 6
+            fill = "#4b647f" if edge_strength > 0.7 else "#93a9bf"
+            self.canvas.create_line(x1, y1, x2, y2, fill=fill, width=width_px)
+
+        max_weight = max(self.node_weights.values(), default=1)
+        for node in nodes:
+            x, y = positions[node]
+            node_radius = 6 + (self.node_weights[node] / max_weight) * 13
+            self.canvas.create_oval(
+                x - node_radius,
+                y - node_radius,
+                x + node_radius,
+                y + node_radius,
+                fill=node_colors.get(node, "#ffffff"),
+                outline="#333333",
+                width=2,
+            )
+            label_y = y + node_radius + 14
+            label_id = self.canvas.create_text(x, label_y, text=node, fill="#222222", font=("TkDefaultFont", 10))
+            bbox = self.canvas.bbox(label_id)
+            if bbox:
+                rect_id = self.canvas.create_rectangle(
+                    bbox[0] - 3,
+                    bbox[1] - 2,
+                    bbox[2] + 3,
+                    bbox[3] + 2,
+                    fill="white",
+                    outline="#dddddd",
+                )
+                self.canvas.tag_lower(rect_id, label_id)
+
+    def show_selected_edge_examples(self, _event=None):
+        selection = self.tree.selection()
+        if not selection:
+            return
+        index = self.edge_item_ids.get(selection[0])
+        if index is None:
+            return
+        edge = self.edges[index]
+        examples = cooccurrence_edge_examples(self.pages, edge.left, edge.right)
+        EdgeExamplesWindow(self, edge, examples)
+
+    def export_csv(self):
+        output_path = filedialog.asksaveasfilename(
+            title="Save co-occurrence CSV",
+            defaultextension=".csv",
+        )
+        if not output_path:
+            return
+        with open(output_path, "w", encoding="utf-8", newline="") as out:
+            writer = csv.writer(out)
+            writer.writerow(["term_a", "term_b", "metric", "score", "cooccurring_units", "unit", "unit_count"])
+            for edge in self.visible_edges():
+                writer.writerow(
+                    [
+                        edge.left,
+                        edge.right,
+                        edge.metric,
+                        f"{edge.score:.6f}",
+                        edge.count,
+                        self.metadata["unit"],
+                        self.metadata["unit_count"],
+                    ]
+                )
+
+    def export_graphml(self):
+        output_path = filedialog.asksaveasfilename(title="Save GraphML", defaultextension=".graphml")
+        if not output_path:
+            return
+        with open(output_path, "w", encoding="utf-8") as out:
+            edges = self.visible_edges()
+            visible_nodes = {term for edge in edges for term in (edge.left, edge.right)}
+            node_ids = {node: f"n{index}" for index, node in enumerate(sorted(visible_nodes))}
+            out.write('<?xml version="1.0" encoding="UTF-8"?>\n')
+            out.write('<graphml xmlns="http://graphml.graphdrawing.org/xmlns">\n')
+            out.write('  <key id="label" for="node" attr.name="label" attr.type="string"/>\n')
+            out.write('  <key id="weight" for="node" attr.name="weight" attr.type="int"/>\n')
+            out.write('  <key id="score" for="edge" attr.name="score" attr.type="double"/>\n')
+            out.write('  <key id="count" for="edge" attr.name="count" attr.type="int"/>\n')
+            out.write('  <key id="metric" for="edge" attr.name="metric" attr.type="string"/>\n')
+            out.write('  <graph edgedefault="undirected">\n')
+            for node, node_id in node_ids.items():
+                weight = self.node_weights[node]
+                out.write(
+                    f'    <node id="{node_id}"><data key="label">{html.escape(node)}</data>'
+                    f'<data key="weight">{weight}</data></node>\n'
+                )
+            for index, edge in enumerate(edges):
+                out.write(
+                    f'    <edge id="e{index}" source="{node_ids[edge.left]}" '
+                    f'target="{node_ids[edge.right]}">'
+                    f'<data key="score">{edge.score:.8f}</data>'
+                    f'<data key="count">{edge.count}</data>'
+                    f'<data key="metric">{html.escape(edge.metric)}</data>'
+                    "</edge>\n"
+                )
+            out.write("  </graph>\n</graphml>\n")
+
+
+class EdgeExamplesWindow(tk.Toplevel):
+    def __init__(self, parent, edge, examples):
+        super().__init__(parent)
+        self.title(f"Edge examples - {edge.left} / {edge.right}")
+        self.geometry("1000x520")
+        self.edge = edge
+        self.examples = examples
+        self._build_ui()
+
+    def _build_ui(self):
+        toolbar = ttk.Frame(self, padding=8)
+        toolbar.pack(fill=tk.X)
+        ttk.Label(
+            toolbar,
+            text=f"{self.edge.left} / {self.edge.right} - {self.edge.metric}: {self.edge.score:.3f}",
+        ).pack(side=tk.LEFT)
+
+        columns = ("title", "author", "page", "snippet")
+        tree = ttk.Treeview(self, columns=columns, show="headings")
+        tree.heading("title", text="Title")
+        tree.heading("author", text="Author")
+        tree.heading("page", text="Page")
+        tree.heading("snippet", text="Snippet")
+        tree.column("title", width=220, anchor=tk.W)
+        tree.column("author", width=160, anchor=tk.W)
+        tree.column("page", width=60, anchor=tk.E)
+        tree.column("snippet", width=540, anchor=tk.W)
+
+        scroll = ttk.Scrollbar(self, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 8))
+        scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 8), pady=(0, 8))
+
+        if not self.examples:
+            tree.insert("", tk.END, values=("", "", "", "No raw-text examples found for this pair."))
+            return
+        for row in self.examples:
+            tree.insert(
+                "",
+                tk.END,
+                values=(row["title"], row["author"], row["page"], row["snippet"]),
+            )
+
+
+class TextSourceViewer(tk.Toplevel):
+    def __init__(self, parent, row):
+        super().__init__(parent)
+        self.title(f"{row.get('title', Path(row['path']).name)} - text")
+        self.geometry("1000x620")
+        self.row = row
+        self._build_ui()
+
+    def _build_ui(self):
+        toolbar = ttk.Frame(self, padding=8)
+        toolbar.pack(fill=tk.X)
+        ttk.Label(
+            toolbar,
+            text=f"{self.row.get('title', '')}  |  unit {self.row.get('page', '')}  |  {self.row.get('keyword', '')}",
+        ).pack(side=tk.LEFT)
+
+        text = tk.Text(self, wrap=tk.WORD)
+        scroll = ttk.Scrollbar(self, orient=tk.VERTICAL, command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 8))
+        scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 8), pady=(0, 8))
+        content = f"{self.row.get('left', '')} {self.row.get('keyword', '')} {self.row.get('right', '')}".strip()
+        text.insert("1.0", content)
+        keyword = self.row.get("keyword", "")
+        if keyword:
+            start = "1.0"
+            while True:
+                pos = text.search(keyword, start, tk.END)
+                if not pos:
+                    break
+                end = f"{pos}+{len(keyword)}c"
+                text.tag_add("keyword", pos, end)
+                start = end
+            text.tag_configure("keyword", background="#ffe66d")
+        text.configure(state=tk.DISABLED)
+
+
+class PDFPageViewer(tk.Toplevel):
+    def __init__(self, parent, pdf_path, page_number, keyword):
+        super().__init__(parent)
+        self.pdf_path = pdf_path
+        self.page_number = page_number
+        self.keyword = keyword
+        self.zoom = 1.5
+        self.photo = None
+        self.page_count = self.get_page_count()
+        self.translation_queue = queue.Queue()
+
+        self.title(f"{pdf_path.name} - page {page_number} - {keyword}")
+        self.geometry("1400x850")
+        self._build_ui()
+        self.render_page()
+        self.after(100, self.process_translation_queue)
+
+    def _build_ui(self):
+        toolbar = ttk.Frame(self, padding=8)
+        toolbar.pack(fill=tk.X)
+
+        ttk.Button(toolbar, text="Previous", command=self.previous_page).pack(side=tk.LEFT)
+        ttk.Button(toolbar, text="Next", command=self.next_page).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Button(toolbar, text="-", width=3, command=self.zoom_out).pack(side=tk.LEFT)
+        ttk.Button(toolbar, text="+", width=3, command=self.zoom_in).pack(side=tk.LEFT, padx=(4, 10))
+        self.page_label_var = tk.StringVar()
+        ttk.Label(toolbar, textvariable=self.page_label_var).pack(side=tk.LEFT)
+
+        main = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
+        main.pack(fill=tk.BOTH, expand=True)
+
+        pdf_frame = ttk.Frame(main)
+        main.add(pdf_frame, weight=3)
+
+        self.canvas = tk.Canvas(pdf_frame, background="#f2f2f2")
+        y_scroll = ttk.Scrollbar(pdf_frame, orient=tk.VERTICAL, command=self.canvas.yview)
+        x_scroll = ttk.Scrollbar(pdf_frame, orient=tk.HORIZONTAL, command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        pdf_frame.rowconfigure(0, weight=1)
+        pdf_frame.columnconfigure(0, weight=1)
+
+        text_frame = ttk.Frame(main)
+        main.add(text_frame, weight=2)
+        text_toolbar = ttk.Frame(text_frame)
+        text_toolbar.pack(fill=tk.X, padx=8, pady=(0, 4))
+        ttk.Label(text_toolbar, text="Selectable page text").pack(side=tk.LEFT)
+        ttk.Button(text_toolbar, text="Translate Selection", command=self.translate_selection).pack(side=tk.RIGHT)
+        self.text = tk.Text(text_frame, wrap=tk.WORD, undo=False)
+        text_scroll = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self.text.yview)
+        self.text.configure(yscrollcommand=text_scroll.set)
+        self.text.pack(fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 4))
+        text_scroll.place(in_=self.text, relx=1.0, rely=0, relheight=1.0, anchor=tk.NE)
+
+        ttk.Label(text_frame, text="Translation").pack(anchor=tk.W, padx=8)
+        self.translation_text = tk.Text(text_frame, wrap=tk.WORD, height=9)
+        translation_scroll = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self.translation_text.yview)
+        self.translation_text.configure(yscrollcommand=translation_scroll.set)
+        self.translation_text.pack(fill=tk.BOTH, expand=False, padx=(8, 0), pady=(0, 8))
+        translation_scroll.place(in_=self.translation_text, relx=1.0, rely=0, relheight=1.0, anchor=tk.NE)
+
+    def get_page_count(self):
+        try:
+            with fitz.open(self.pdf_path) as doc:
+                return len(doc)
+        except Exception:
+            return max(1, self.page_number)
+
+    def zoom_in(self):
+        self.zoom = min(4.0, self.zoom + 0.25)
+        self.render_page()
+
+    def zoom_out(self):
+        self.zoom = max(0.5, self.zoom - 0.25)
+        self.render_page()
+
+    def previous_page(self):
+        if self.page_number <= 1:
+            return
+        self.page_number -= 1
+        self.render_page()
+
+    def next_page(self):
+        if self.page_number >= self.page_count:
+            return
+        self.page_number += 1
+        self.render_page()
+
+    def render_page(self):
+        try:
+            image_bytes, highlight_count, page_text = render_pdf_page_with_highlights(
+                self.pdf_path,
+                self.page_number,
+                self.keyword,
+                self.zoom,
+            )
+        except Exception as exc:
+            messagebox.showerror("PDF viewer error", str(exc), parent=self)
+            return
+
+        encoded = base64.b64encode(image_bytes).decode("ascii")
+        self.photo = tk.PhotoImage(data=encoded)
+        self.canvas.delete("all")
+        self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo)
+        self.canvas.configure(scrollregion=(0, 0, self.photo.width(), self.photo.height()))
+        self.page_label_var.set(f"{self.pdf_path.name}  |  page {self.page_number}/{self.page_count}  |  {self.keyword}")
+        self.title(f"{self.pdf_path.name} - page {self.page_number}/{self.page_count} - {self.keyword}")
+        self.render_selectable_text(page_text)
+
+        if highlight_count == 0:
+            self.canvas.create_text(
+                20,
+                20,
+                anchor=tk.NW,
+                text="No PDF text-position highlight found on this page.",
+                fill="#a00000",
+                font=("TkDefaultFont", 14, "bold"),
+            )
+
+    def render_selectable_text(self, page_text):
+        self.text.configure(state=tk.NORMAL)
+        self.text.delete("1.0", tk.END)
+        self.text.insert("1.0", page_text or "")
+        self.text.tag_delete("keyword")
+        keyword = normalize_text(self.keyword)
+        if keyword:
+            start = "1.0"
+            while True:
+                pos = self.text.search(keyword, start, tk.END, nocase=is_ascii(keyword))
+                if not pos:
+                    break
+                end = f"{pos}+{len(keyword)}c"
+                self.text.tag_add("keyword", pos, end)
+                start = end
+            self.text.tag_configure("keyword", background="#ffe66d")
+        self.text.configure(state=tk.NORMAL)
+
+    def translate_selection(self):
+        try:
+            selected = self.text.get(tk.SEL_FIRST, tk.SEL_LAST).strip()
+        except tk.TclError:
+            messagebox.showwarning("No selection", "Select text in the page text pane first.", parent=self)
+            return
+        if not selected:
+            messagebox.showwarning("No selection", "Select text in the page text pane first.", parent=self)
+            return
+
+        self.translation_text.configure(state=tk.NORMAL)
+        self.translation_text.delete("1.0", tk.END)
+        self.translation_text.insert("1.0", "Translating with Ollama qwen2.5:14b...")
+        self.translation_text.configure(state=tk.DISABLED)
+        thread = threading.Thread(target=self.translate_with_ollama_worker, args=(selected,), daemon=True)
+        thread.start()
+
+    def translate_with_ollama_worker(self, selected):
+        try:
+            translation = translate_with_ollama(selected)
+            self.translation_queue.put(("ok", translation))
+        except Exception as exc:
+            self.translation_queue.put(("error", str(exc)))
+
+    def process_translation_queue(self):
+        try:
+            while True:
+                status, payload = self.translation_queue.get_nowait()
+                self.translation_text.configure(state=tk.NORMAL)
+                self.translation_text.delete("1.0", tk.END)
+                if status == "ok":
+                    self.translation_text.insert("1.0", payload)
+                else:
+                    self.translation_text.insert("1.0", f"Translation failed: {payload}")
+                self.translation_text.configure(state=tk.NORMAL)
+        except queue.Empty:
+            pass
+        if self.winfo_exists():
+            self.after(100, self.process_translation_queue)
+
+
+def render_pdf_page_with_highlights(pdf_path, page_number, keyword, zoom):
+    keyword = normalize_text(keyword)
+    with fitz.open(pdf_path) as doc:
+        page = doc.load_page(page_number - 1)
+        page_text = page.get_text()
+        quads = page.search_for(keyword, quads=True)
+
+        if not quads:
+            quads = page.search_for(keyword, quads=True, flags=fitz.TEXT_DEHYPHENATE)
+
+        for quad in quads:
+            annot = page.add_highlight_annot(quad)
+            annot.set_colors(stroke=(1, 0.85, 0.05))
+            annot.set_info({"title": "KWIC", "subject": keyword, "content": keyword})
+            annot.update()
+
+        pixmap = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False, annots=True)
+        return pixmap.tobytes("png"), len(quads), page_text
+
+
+def translate_with_ollama(text, model="qwen2.5:14b"):
+    prompt = (
+        "Translate the following text into clear English. Preserve names, dates, and technical terms where useful. "
+        "Return only the translation.\n\n"
+        f"{text}"
+    )
+    payload = json.dumps(
+        {
+            "model": model,
+            "prompt": prompt,
+            "stream": False,
+            "options": {"temperature": 0.1},
+        }
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        "http://127.0.0.1:11434/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.URLError as exc:
+        raise RuntimeError("Could not reach local Ollama at http://127.0.0.1:11434.") from exc
+    translation = data.get("response", "").strip()
+    if not translation:
+        raise RuntimeError("Ollama returned an empty translation.")
+    return translation
+
+
+def open_file_with_system_viewer(path):
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(path)
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    elif os.name == "nt":
+        os.startfile(path)  # type: ignore[attr-defined]
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
+
+
+def main():
+    """Launch the QWIK desktop application."""
+    KWICApp().mainloop()
+
+
+if __name__ == "__main__":
+    main()

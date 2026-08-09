@@ -103,6 +103,34 @@ uv run qwik
 
 Use **New Project** or **Open Project**, add PDF/TXT sources, select **Index Sources**, and then use the Analysis tab. The command starts the Tkinter GUI; it does not start a web server.
 
+## TXT corpus structure
+
+QWIK accepts KH Coder–style, XML-like heading markup in TXT corpora. This is
+heading markup rather than a strict XML schema: QWIK recognizes paired
+`H1`–`H5` tags, case-insensitively, and treats the text between headings as
+content. Lower-level heading context is cleared when a higher-level heading
+starts.
+
+For newspaper-style material, a typical hierarchy is year → month → article:
+
+```text
+<H1>2025</H1>
+<H2>dec</H2>
+<H3>（現場へ！）全国方言サバイバル２：１　混ざり合うウチナーグチ</H3>
+「遅れてるのかなあ」「めっちゃ……」。沖縄県宜野湾市のバス停にいると、
+女子高校生たちの会話が聞こえた。
+
+<H3>「鹿児島弁トランプ」、方言の魅力を再発見　児童文学作家が作製　／佐賀県</H3>
+すべてのカードに鹿児島弁の言葉が書かれた「鹿児島弁トランプ」をつくった。
+```
+
+The sample is illustrative; headings and content can use different values and
+additional levels. When importing TXT files, QWIK lets you choose the date
+tag, title tag, and body tags. The defaults are `H1` for date, `H2` for title,
+and `H2`–`H5` for body content. To treat each article in the hierarchy above
+as a document, select `H1` as the date tag, `H3` as the title tag, and include
+`H3` (and any deeper levels) as body tags.
+
 ## Local user data
 
 Source PDFs and TXT corpora, project databases, BibTeX files, reports, CSV/GraphML exports, annotated PDFs, caches, downloaded model files, and other generated outputs are local user data. They may contain private or copyrighted research material and are intentionally excluded from the public repository by `.gitignore`. Keep backups of anything you need; ignored files are not versioned or published by this project.
@@ -117,4 +145,9 @@ QWIK is released under the [MIT License](LICENSE).
 
 ## Acknowledgments
 
-QWIK came mainly into existence because MacOS Support for the text-mining tool [KhCoder](https://github.com/ko-ichi-h/khcoder) is commercial and the source code itself was closed. My aim was to create somewhat of an interoperability between the two toolsets thus QWIK and KhCoder share a significant amount of core ideas.
+QWIK was inspired broadly by the text-mining tool [KH Coder](https://github.com/ko-ichi-h/khcoder), including its hierarchical heading-marked text model and structured analysis workflows. The project came into existence partly because macOS support for KH Coder is commercial and its source code is closed.
+
+A central aim is interoperability between QWIK and KH Coder. Where full
+interoperability is not yet possible, QWIK aims to remain compatible with KH
+Coder's conventions—especially its TXT corpus structuring and coding system. QWIK is an independent
+project and is not affiliated with KH Coder.

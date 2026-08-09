@@ -12,6 +12,7 @@ import queue
 import re
 import sqlite3
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -373,6 +374,51 @@ def stanford_install_help():
         "Install Java 8+ and download the Stanford POS Tagger bundle from "
         "the Stanford POS Models window."
     )
+
+
+def download_stanford_bundle(archive_path):
+    """Download the Stanford archive using the host certificate store when possible."""
+    curl = shutil.which("curl")
+    if curl:
+        LOGGER.info("Downloading Stanford POS bundle with curl")
+        result = subprocess.run(
+            [
+                curl,
+                "--location",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--retry",
+                "2",
+                "--connect-timeout",
+                "20",
+                "--max-time",
+                "300",
+                "--output",
+                str(archive_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            return
+        detail = (result.stderr or result.stdout or "curl download failed").strip().splitlines()[-1]
+        LOGGER.warning("curl Stanford bundle download failed: %s", detail)
+
+    ssl_context = ssl.create_default_context()
+    try:
+        import certifi
+    except ImportError:
+        pass
+    else:
+        ssl_context = ssl.create_default_context(cafile=certifi.where())
+    with urllib.request.urlopen(STANFORD_TAGGER_URL, timeout=60, context=ssl_context) as response, Path(archive_path).open("wb") as archive:
+        while True:
+            chunk = response.read(1024 * 1024)
+            if not chunk:
+                break
+            archive.write(chunk)
 
 
 def set_tokenizer_engine(engine, language=None):
@@ -4964,18 +5010,8 @@ class StanfordModelManagerWindow(tk.Toplevel):
             LOGGER.info("Starting Stanford POS bundle download url=%s", STANFORD_TAGGER_URL)
             temporary_directory = Path(tempfile.mkdtemp(prefix="qwik-stanford-"))
             archive_path = temporary_directory / "stanford-tagger.zip"
-            with urllib.request.urlopen(STANFORD_TAGGER_URL, timeout=60) as response, archive_path.open("wb") as archive:
-                total = int(response.headers.get("Content-Length", "0") or 0)
-                downloaded = 0
-                while True:
-                    chunk = response.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    archive.write(chunk)
-                    downloaded += len(chunk)
-                    if total:
-                        percent = downloaded * 100 // total
-                        self.events.put(("status", f"Downloading Stanford POS bundle... {percent}%"))
+            self.events.put(("status", "Downloading Stanford POS bundle..."))
+            download_stanford_bundle(archive_path)
 
             extraction_directory = temporary_directory / "extracted"
             extraction_directory.mkdir()

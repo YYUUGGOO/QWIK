@@ -13,6 +13,7 @@ dependencies = [
     "pymupdf>=1.23.0",
     "fugashi>=1.3.0",
     "ipadic>=1.0.0",
+    "mecab-python3>=1.0.0",
 ]
 
 [project.optional-dependencies]

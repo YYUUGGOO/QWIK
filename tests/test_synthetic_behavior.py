@@ -1,3 +1,5 @@
+import sqlite3
+
 import fitz
 
 import kwic_pdf_gui as gui
@@ -44,6 +46,43 @@ def test_nfkc_and_ascii_matching_are_distinct():
     assert gui.match_query("ABC", "abc", "Complete match")
     assert not gui.match_query("沖縄", "おきなわ", "Complete match")
     assert gui.match_query("沖縄語", "沖縄", "Forward match")
+
+
+def test_ipadic_base_forms_and_default_content_eligibility(monkeypatch, tmp_path):
+    class FakeToken:
+        def __init__(self, surface, feature):
+            self.surface = surface
+            self.feature = feature
+
+    # IPADIC's GenericTagger layout is POS1..4, conjugation type/form, base
+    # form, reading and pronunciation.  These examples used to become `なっ`,
+    # `さん`, and other noisy network nodes.
+    tokens = [
+        FakeToken("なっ", ("動詞", "自立", "*", "*", "五段・ラ行", "連用タ接続", "なる", "ナッ", "ナッ")),
+        FakeToken("さん", ("名詞", "接尾", "人名", "*", "*", "*", "さん", "サン", "サン")),
+        FakeToken("写真", ("名詞", "一般", "*", "*", "*", "*", "写真", "シャシン", "シャシン")),
+        FakeToken("を", ("助詞", "格助詞", "一般", "*", "*", "*", "を", "ヲ", "ヲ")),
+        FakeToken("する", ("動詞", "自立", "*", "*", "サ変・スル", "基本形", "する", "スル", "スル")),
+    ]
+    monkeypatch.setattr(gui, "get_mecab_tagger", lambda: lambda _text: tokens)
+    monkeypatch.setattr(gui, "TOKENIZER_ENGINE", "fugashi")
+
+    records = gui.tokenize_text_records("ignored")
+    assert records[0]["lemma"] == "なる"
+    assert records[0]["normalized"] == "なる"
+    assert records[1]["pos_raw"] == "名詞,接尾,人名"
+    assert records[1]["pos2"] == "接尾"
+    assert not records[0]["default_content"]
+    assert not records[1]["default_content"]
+    assert records[2]["default_content"]
+    assert gui.keep_token("を") and gui.keep_token("する")
+
+    page = make_unit(tmp_path, "ignored")
+    page._token_records = records
+    page.tokens = [record["normalized"] for record in records]
+    page.token_pos = [(record["normalized"], record["pos_kh"]) for record in records]
+    assert gui.page_tokens(page, pos_filter=gui.DEFAULT_COOCCURRENCE_POS) == ["写真"]
+    assert gui.page_tokens(page, pos_filter=gui.POS_CATEGORIES) == ["なる", "さん", "写真", "を", "する"]
 
 
 def test_heading_units_preserve_heading_context_and_exclude_references(tmp_path):
@@ -98,6 +137,162 @@ def test_token_kwic_uses_injected_records_and_supports_variants(tmp_path):
     assert rows[0]["right"] == "beta"
 
 
+def test_khcoder_style_cooccurrence_metrics_and_frequency_filters(tmp_path):
+    units = []
+    for index, words in enumerate(
+        (("alpha", "beta"), ("alpha", "gamma"), ("alpha", "beta", "gamma")),
+        start=1,
+    ):
+        unit = gui.make_text_unit(
+            tmp_path / "network.pdf", "pdf", "Page", index, " ".join(words), page=index
+        )
+        unit._token_records = [
+            {
+                "surface": word,
+                "lemma": word,
+                "normalized": word,
+                "pos_raw": "Noun",
+                "pos_kh": "Noun",
+                "conj_type": "",
+                "conj_form": "",
+            }
+            for word in words
+        ]
+        unit.tokens = list(words)
+        unit.token_pos = [(word, "Noun") for word in words]
+        units.append(unit)
+
+    edges, weights, metadata = gui.cooccurrence_network(
+        units,
+        top_terms=10,
+        top_edges=10,
+        min_score=0,
+        min_term_count=1,
+        min_cooccurrences=1,
+        metric="Simpson",
+        unit="Page",
+        pos_filter=["Noun"],
+        max_term_percent=100,
+    )
+    pair = next(edge for edge in edges if {edge.left, edge.right} == {"alpha", "beta"})
+    assert pair.score == 1.0
+    assert pair.count == 2
+    assert weights["alpha"] == 3
+    assert metadata["unit_frequencies"]["beta"] == 2
+
+    filtered, _, _ = gui.cooccurrence_network(
+        units,
+        top_terms=10,
+        top_edges=10,
+        min_score=0,
+        min_term_count=3,
+        min_cooccurrences=1,
+        metric="Jaccard",
+        unit="Page",
+        pos_filter=["Noun"],
+        max_term_percent=100,
+    )
+    assert filtered == []
+
+
+def test_cooccurrence_preserves_term_frequency_but_uses_binary_unit_presence(tmp_path, monkeypatch):
+    page = gui.make_text_unit(tmp_path / "repeated.pdf", "pdf", "Page", 1, "alpha alpha beta", page=1)
+    monkeypatch.setattr(gui, "page_tokens", lambda *_args, **_kwargs: ["alpha", "alpha", "beta"])
+
+    edges, weights, metadata = gui.cooccurrence_network(
+        [page],
+        top_terms=10,
+        top_edges=10,
+        min_score=0,
+        min_term_count=1,
+        min_cooccurrences=1,
+        metric="Jaccard",
+        unit="Page",
+        max_term_percent=100,
+    )
+
+    pair = next(edge for edge in edges if {edge.left, edge.right} == {"alpha", "beta"})
+    assert pair.count == 1
+    assert pair.score == 1.0
+    assert weights["alpha"] == 2
+    assert metadata["term_frequencies"]["alpha"] == 2
+    assert metadata["unit_frequencies"]["alpha"] == 1
+
+
+def test_cooccurrence_defaults_to_sentence_units_and_page_remains_available(tmp_path, monkeypatch):
+    page = gui.make_text_unit(
+        tmp_path / "sentences.pdf", "pdf", "Page", 1, "alpha beta. alpha gamma.", page=1
+    )
+
+    def tokens_for_unit(unit, *_args, **_kwargs):
+        if unit.unit_type == "Page":
+            return ["alpha", "beta", "alpha", "gamma"]
+        return ["alpha", "beta"] if "beta" in unit.text else ["alpha", "gamma"]
+
+    monkeypatch.setattr(gui, "page_tokens", tokens_for_unit)
+    options = {
+        "top_terms": 10,
+        "top_edges": 10,
+        "min_score": 0,
+        "min_term_count": 1,
+        "min_cooccurrences": 1,
+        "metric": "Jaccard",
+        "max_term_percent": 100,
+    }
+
+    sentence_edges, _, sentence_metadata = gui.cooccurrence_network([page], **options)
+    page_edges, _, page_metadata = gui.cooccurrence_network([page], unit="Page", **options)
+    sentence_pairs = {frozenset((edge.left, edge.right)) for edge in sentence_edges}
+    page_pairs = {frozenset((edge.left, edge.right)) for edge in page_edges}
+
+    assert sentence_metadata["unit"] == "Sentence"
+    assert sentence_metadata["unit_count"] == 2
+    assert frozenset(("beta", "gamma")) not in sentence_pairs
+    assert page_metadata["unit_count"] == 1
+    assert frozenset(("beta", "gamma")) in page_pairs
+
+
+def test_top_terms_limits_display_without_preemptively_dropping_candidates(tmp_path):
+    units = []
+    for index, words in enumerate((("alpha", "beta"), ("alpha", "gamma")), start=1):
+        unit = gui.make_text_unit(tmp_path / "ranked.pdf", "pdf", "Page", index, " ".join(words), page=index)
+        unit._token_records = [
+            {
+                "surface": word,
+                "lemma": word,
+                "normalized": word,
+                "pos_raw": "名詞,一般",
+                "pos_kh": "Noun",
+                "pos1": "名詞",
+                "pos2": "一般",
+                "pos3": "",
+                "pos4": "",
+                "script": "other",
+                "default_content": True,
+                "conj_type": "",
+                "conj_form": "",
+            }
+            for word in words
+        ]
+        unit.tokens = list(words)
+        unit.token_pos = [(word, "Noun") for word in words]
+        units.append(unit)
+
+    _edges, _weights, metadata = gui.cooccurrence_network(
+        units,
+        top_terms=1,
+        top_edges=10,
+        min_score=0,
+        min_term_count=1,
+        min_cooccurrences=1,
+        unit="Page",
+        pos_filter=["Noun"],
+        max_term_percent=100,
+    )
+    assert metadata["candidate_count"] == 3
+    assert len(metadata["display_terms"]) == 1
+
+
 def test_codebook_and_bibtex_parsing(tmp_path):
     assert gui.parse_codebook("# location\n沖縄, 琉球\n* language\nJapanese\n") == {
         "location": ["沖縄", "琉球"],
@@ -148,6 +343,25 @@ def test_project_database_round_trip(tmp_path):
     assert loaded["pages"][0].text == page.text
     assert loaded["pages"][0].h1 == "2024"
     assert loaded["pages"][0].tokens == page.tokens
+
+
+def test_project_database_invalidates_tokens_when_tokenization_contract_changes(tmp_path):
+    page = make_unit(tmp_path, "Alpha 沖縄")
+    db_path = tmp_path / "project.qwik"
+    gui.save_project_db(
+        db_path,
+        {"pages": [page], "tokenizer_engine": "fugashi"},
+    )
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            "UPDATE settings SET value = ? WHERE key = 'tokenizer_signature'",
+            ("legacy-signature",),
+        )
+        connection.commit()
+
+    loaded = gui.load_project_db(db_path)
+    assert loaded["pages"][0].tokens is None
+    assert loaded["pages"][0].token_pos is None
 
 
 def test_pdf_extraction_normalizes_text_and_maps_pages(tmp_path):

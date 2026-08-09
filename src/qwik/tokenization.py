@@ -104,3 +104,71 @@ class TokenizerCallable(Protocol):
 
 
 DEFAULT_TOKENIZERS = TokenizerRegistry()
+
+
+class MeCabTokenizer:
+    """MeCab/IPADIC adapter producing QWIK's canonical token objects.
+
+    ``mecab-python3`` does not know where IPADIC is installed on every
+    platform.  Passing ``ipadic.MECAB_ARGS`` explicitly makes the tokenizer
+    self-contained and avoids relying on a machine-wide ``/etc/mecabrc``.
+    The imports stay lazy so the pure QWIK models remain importable when the
+    optional Japanese tokenizer dependencies are absent.
+    """
+
+    name = "mecab"
+
+    def __init__(self) -> None:
+        try:
+            import MeCab
+            import ipadic
+        except ImportError as exc:
+            raise RuntimeError(
+                "MeCabTokenizer requires mecab-python3 and ipadic. "
+                "Install them with: uv sync"
+            ) from exc
+
+        try:
+            self._tagger = MeCab.Tagger(ipadic.MECAB_ARGS)
+            # Force initialization here so configuration errors are reported
+            # at construction time rather than halfway through indexing.
+            self._tagger.parse("")
+        except Exception as exc:
+            raise RuntimeError(
+                "Could not initialize MeCab with the bundled IPADIC dictionary. "
+                "Check that mecab-python3 and ipadic are installed."
+            ) from exc
+
+    def tokenize(self, text: str) -> tuple[Token, ...]:
+        """Return MeCab tokens, retaining POS and inflection metadata."""
+        if not text:
+            return ()
+
+        tokens: list[Token] = []
+        node = self._tagger.parseToNode(str(text))
+        while node is not None:
+            surface = normalize_text(node.surface or "")
+            feature = (node.feature or "").split(",")
+            if surface:
+                pos_parts = [part for part in feature[:4] if part and part != "*"]
+                pos1 = pos_parts[0] if pos_parts else ""
+                pos2 = pos_parts[1] if len(pos_parts) > 1 else ""
+                lemma = feature[6] if len(feature) > 6 and feature[6] != "*" else surface
+                lemma = normalize_text(lemma)
+                tokens.append(
+                    Token(
+                        position=len(tokens),
+                        surface=surface,
+                        lemma=lemma,
+                        normalized=normalize_token(lemma),
+                        pos_raw=",".join(pos_parts),
+                        pos=normalize_pos(pos1, pos2),
+                        conjugation_type=(feature[4] if len(feature) > 4 and feature[4] != "*" else ""),
+                        conjugation_form=(feature[5] if len(feature) > 5 and feature[5] != "*" else ""),
+                    )
+                )
+            node = node.next
+        return tuple(tokens)
+
+
+DEFAULT_TOKENIZERS.register("mecab", MeCabTokenizer)

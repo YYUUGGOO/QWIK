@@ -54,10 +54,17 @@ try:
 except ImportError:
     esupar = None
 
+try:
+    from qwik.tokenization import MeCabTokenizer
+except ImportError:
+    MeCabTokenizer = None
+
 MECAB_TAGGER = None
+MECAB_TOKENIZER = None
 SUDACHI_TOKENIZER = None
 ESUPAR_PIPELINE = None
 TOKENIZER_ENGINE = "fugashi"
+TOKENIZATION_SCHEMA_VERSION = "khcoder-compatible-v2"
 MIN_TOKEN_LEN = 2
 STOPWORDS = {
     "する",
@@ -95,6 +102,17 @@ POS_CATEGORIES = [
 
 DEFAULT_COOCCURRENCE_POS = ["Noun", "Proper noun", "Verb", "Adjective", "Adverb"]
 DEFAULT_TERM_FREQUENCY_POS = list(DEFAULT_COOCCURRENCE_POS)
+DEFAULT_COOCCURRENCE_UNIT = "Sentence"
+COOCCURRENCE_METRICS = ["Jaccard", "Dice", "Simpson", "Cosine", "Euclid", "PMI", "Normalized PMI"]
+NETWORK_COLOR_MODES = [
+    "Modularity communities",
+    "Random-walk communities",
+    "Betweenness communities",
+    "Betweenness centrality",
+    "Degree centrality",
+    "Eigenvector centrality",
+    "None",
+]
 SENTENCE_PATTERN = re.compile(r"[^。．.!?！？\n]+[。．.!?！？]?")
 ANALYSIS_UNIT_TYPES = ["Sentence", "Paragraph", "H1", "H2", "H3", "H4", "H5", "Page", "Document"]
 DEFAULT_TXT_PARSE_SETTINGS = {
@@ -269,6 +287,20 @@ def get_mecab_tagger():
     return MECAB_TAGGER
 
 
+def get_mecab_tokenizer():
+    """Return the explicit MeCab/IPADIC adapter used by the GUI option."""
+    global MECAB_TOKENIZER
+    if MECAB_TOKENIZER is False or MeCabTokenizer is None:
+        return None
+    if MECAB_TOKENIZER is None:
+        try:
+            MECAB_TOKENIZER = MeCabTokenizer()
+        except RuntimeError:
+            MECAB_TOKENIZER = False
+            return None
+    return MECAB_TOKENIZER
+
+
 def get_sudachi_tokenizer():
     global SUDACHI_TOKENIZER
     if SUDACHI_TOKENIZER is False:
@@ -304,10 +336,19 @@ def set_tokenizer_engine(engine):
     TOKENIZER_ENGINE = engine
 
 
+def tokenizer_signature(engine=None):
+    """Return the tokenization contract used by persisted token records."""
+    return f"{engine or TOKENIZER_ENGINE}:{TOKENIZATION_SCHEMA_VERSION}"
+
+
 def morphological_engine_name():
     if TOKENIZER_ENGINE == "esupar":
         if get_esupar_pipeline() is not None:
             return "esupar"
+        return None
+    if TOKENIZER_ENGINE == "mecab":
+        if get_mecab_tokenizer() is not None:
+            return "MeCab/IPADIC"
         return None
     if get_mecab_tagger() is not None:
         return "MeCab/fugashi"
@@ -317,6 +358,11 @@ def morphological_engine_name():
 def token_surface(token):
     feature = getattr(token, "feature", None)
     lemma = getattr(feature, "lemma", None) if feature is not None else None
+    # GenericTagger(ipadic.MECAB_ARGS) exposes the original IPADIC CSV
+    # feature tuple rather than fugashi's named feature object.  Its base form
+    # is field 6 (after POS1..4, conjugation type and conjugation form).
+    if (not lemma or lemma == "*") and isinstance(feature, (tuple, list)) and len(feature) > 6:
+        lemma = feature[6]
     if lemma and lemma != "*":
         return normalize_text(lemma)
     return normalize_text(token.surface)
@@ -385,12 +431,116 @@ def normalize_pos(pos1, pos2=""):
     return "Other"
 
 
+def token_feature_parts(token):
+    """Return the POS hierarchy and conjugation data without losing IPADIC detail."""
+    feature = getattr(token, "feature", None)
+    if isinstance(feature, (tuple, list)):
+        values = [str(value) if value and value != "*" else "" for value in feature]
+        return (
+            values[0] if len(values) > 0 else "",
+            values[1] if len(values) > 1 else "",
+            values[2] if len(values) > 2 else "",
+            values[3] if len(values) > 3 else "",
+            values[4] if len(values) > 4 else "",
+            values[5] if len(values) > 5 else "",
+        )
+    if feature is None:
+        return ("", "", "", "", "", "")
+    return (
+        str(getattr(feature, "pos1", "") or ""),
+        str(getattr(feature, "pos2", "") or ""),
+        str(getattr(feature, "pos3", "") or ""),
+        str(getattr(feature, "pos4", "") or ""),
+        str(getattr(feature, "cType", "") or ""),
+        str(getattr(feature, "cForm", "") or ""),
+    )
+
+
+def is_hiragana_only(token):
+    """Whether a lexical token is written entirely in hiragana (plus ー)."""
+    return bool(token) and all("\u3040" <= char <= "\u309f" or char == "ー" for char in token)
+
+
+def is_default_content_record(record):
+    """KH Coder-like default eligibility for content-word analyses.
+
+    Detailed IPADIC classifications are deliberately retained in ``pos_raw``
+    and these fields, instead of flattening suffix/non-independent and
+    hiragana-only forms into ordinary nouns and verbs.  Users can still
+    include them by choosing a non-default POS selection (notably ``All``).
+    """
+    pos1 = record.get("pos1", "")
+    pos2 = record.get("pos2", "")
+    pos3 = record.get("pos3", "")
+    lemma = record.get("lemma", "")
+    if pos1 in {"名詞", "NOUN", "動詞", "VERB", "形容詞", "ADJ", "形状詞", "副詞", "ADV"}:
+        if pos2 in {"接尾", "非自立", "Suffix", "Non-independent"}:
+            return False
+        if pos3 in {"非自立", "接尾", "Non-independent", "Suffix"}:
+            return False
+        if is_hiragana_only(lemma):
+            return False
+    return True
+
+
+def uses_default_content_filter(pos_filter):
+    """The default content POS preset is stricter than a user custom filter."""
+    return bool(pos_filter) and set(pos_filter) == set(DEFAULT_COOCCURRENCE_POS) and len(pos_filter) == len(
+        DEFAULT_COOCCURRENCE_POS
+    )
+
+
+def record_matches_pos_filter(record, pos_filter=None):
+    if pos_filter and record["pos_kh"] not in set(pos_filter):
+        return False
+    return not uses_default_content_filter(pos_filter) or record.get("default_content", True)
+
+
+def enrich_token_record(record):
+    """Hydrate derived POS/script fields for records loaded from SQLite."""
+    if not record.get("pos1"):
+        parts = [part for part in str(record.get("pos_raw", "")).split(",") if part and part != "*"]
+        record["pos1"] = parts[0] if parts else ""
+        record["pos2"] = parts[1] if len(parts) > 1 else ""
+        record["pos3"] = parts[2] if len(parts) > 2 else ""
+        record["pos4"] = parts[3] if len(parts) > 3 else ""
+    record.setdefault("script", "hiragana" if is_hiragana_only(record.get("lemma", "")) else "other")
+    record["default_content"] = is_default_content_record(record)
+    return record
+
+
 def tokenize_text(text):
     return [surface for surface, _pos in tokenize_text_with_pos(text)]
 
 
 def tokenize_text_records(text):
     text = normalize_text(text)
+    if TOKENIZER_ENGINE == "mecab":
+        tokenizer = get_mecab_tokenizer()
+        if tokenizer is None:
+            raise RuntimeError(
+                "MeCab/IPADIC is unavailable. Install mecab-python3 and ipadic with: uv sync"
+            )
+        records = []
+        for token in tokenizer.tokenize(text):
+            pos_parts = [part for part in token.pos_raw.split(",") if part]
+            record = {
+                "surface": token.surface,
+                "lemma": token.lemma,
+                "normalized": token.normalized,
+                "pos_raw": token.pos_raw,
+                "pos_kh": token.pos,
+                "pos1": pos_parts[0] if pos_parts else "",
+                "pos2": pos_parts[1] if len(pos_parts) > 1 else "",
+                "pos3": pos_parts[2] if len(pos_parts) > 2 else "",
+                "pos4": pos_parts[3] if len(pos_parts) > 3 else "",
+                "script": "hiragana" if is_hiragana_only(token.lemma) else "other",
+                "conj_type": token.conjugation_type,
+                "conj_form": token.conjugation_form,
+            }
+            record["default_content"] = is_default_content_record(record)
+            records.append(record)
+        return records
     if TOKENIZER_ENGINE == "esupar":
         pipeline = get_esupar_pipeline()
         if pipeline is None:
@@ -403,22 +553,28 @@ def tokenize_text_records(text):
             if len(columns) < 4 or "-" in columns[0] or "." in columns[0]:
                 continue
             surface = normalize_text(columns[1])
-            if not keep_token(surface):
-                continue
             lemma = normalize_text(columns[2]) if len(columns) > 2 and columns[2] != "_" else surface
+            if not keep_token(lemma):
+                continue
             normalized = lemma.casefold() if is_ascii(lemma) else lemma
             pos_raw = columns[3]
-            records.append(
-                {
-                    "surface": surface,
-                    "lemma": lemma,
-                    "normalized": normalized,
-                    "pos_raw": pos_raw,
-                    "pos_kh": normalize_pos(pos_raw),
-                    "conj_type": "",
-                    "conj_form": "",
-                }
-            )
+            pos_parts = [part for part in pos_raw.split(",") if part and part != "_"]
+            record = {
+                "surface": surface,
+                "lemma": lemma,
+                "normalized": normalized,
+                "pos_raw": pos_raw,
+                "pos_kh": normalize_pos(pos_parts[0] if pos_parts else "", pos_parts[1] if len(pos_parts) > 1 else ""),
+                "pos1": pos_parts[0] if pos_parts else "",
+                "pos2": pos_parts[1] if len(pos_parts) > 1 else "",
+                "pos3": pos_parts[2] if len(pos_parts) > 2 else "",
+                "pos4": pos_parts[3] if len(pos_parts) > 3 else "",
+                "script": "hiragana" if is_hiragana_only(lemma) else "other",
+                "conj_type": "",
+                "conj_form": "",
+            }
+            record["default_content"] = is_default_content_record(record)
+            records.append(record)
         return records
 
     tagger = get_mecab_tagger()
@@ -433,40 +589,25 @@ def tokenize_text_records(text):
         lemma = token_surface(token)
         if not keep_token(lemma):
             continue
-        feature = getattr(token, "feature", None)
-        pos_raw = ""
-        conj_type = ""
-        conj_form = ""
-        if feature is not None:
-            if isinstance(feature, (tuple, list)):
-                pos_raw = ",".join(str(part) for part in feature[:4] if part and part != "*")
-                conj_type = str(feature[4]) if len(feature) > 4 and feature[4] != "*" else ""
-                conj_form = str(feature[5]) if len(feature) > 5 and feature[5] != "*" else ""
-            else:
-                pos_raw = ",".join(
-                    str(part)
-                    for part in (
-                        getattr(feature, "pos1", ""),
-                        getattr(feature, "pos2", ""),
-                        getattr(feature, "pos3", ""),
-                        getattr(feature, "pos4", ""),
-                    )
-                    if part and part != "*"
-                )
-                conj_type = getattr(feature, "cType", "") or ""
-                conj_form = getattr(feature, "cForm", "") or ""
+        pos1, pos2, pos3, pos4, conj_type, conj_form = token_feature_parts(token)
+        pos_raw = ",".join(part for part in (pos1, pos2, pos3, pos4) if part)
         normalized = lemma.casefold() if is_ascii(lemma) else lemma
-        records.append(
-            {
-                "surface": surface or lemma,
-                "lemma": lemma,
-                "normalized": normalized,
-                "pos_raw": pos_raw,
-                "pos_kh": token_pos(token),
-                "conj_type": conj_type,
-                "conj_form": conj_form,
-            }
-        )
+        record = {
+            "surface": surface or lemma,
+            "lemma": lemma,
+            "normalized": normalized,
+            "pos_raw": pos_raw,
+            "pos_kh": normalize_pos(pos1, pos2),
+            "pos1": pos1,
+            "pos2": pos2,
+            "pos3": pos3,
+            "pos4": pos4,
+            "script": "hiragana" if is_hiragana_only(lemma) else "other",
+            "conj_type": conj_type,
+            "conj_form": conj_form,
+        }
+        record["default_content"] = is_default_content_record(record)
+        records.append(record)
     return records
 
 
@@ -658,21 +799,14 @@ def apply_join_rules_with_pos(token_pos_pairs, join_rules):
 
 
 def page_tokens(page, join_rules=None, excluded_words=None, pos_filter=None):
-    if pos_filter:
-        if page.token_pos is None:
-            page._token_records = tokenize_text_records(page.text)
-            page.token_pos = [(record["normalized"], record["pos_kh"]) for record in page._token_records]
-            page.tokens = [surface for surface, _pos in page.token_pos]
-        token_pos_pairs = apply_join_rules_with_pos(page.token_pos, join_rules or [])
-        allowed = set(pos_filter)
-        token_pos_pairs = [(surface, pos) for surface, pos in token_pos_pairs if pos in allowed]
-        tokens = [surface for surface, _pos in token_pos_pairs]
-    else:
-        if page.tokens is None:
-            page._token_records = tokenize_text_records(page.text)
-            page.token_pos = [(record["normalized"], record["pos_kh"]) for record in page._token_records]
-            page.tokens = [surface for surface, _pos in page.token_pos]
-        tokens = apply_join_rules(page.tokens, join_rules or [])
+    records = unit_token_records(page)
+    token_pos_pairs = [
+        (record["normalized"], record["pos_kh"])
+        for record in records
+        if record_matches_pos_filter(record, pos_filter)
+    ]
+    token_pos_pairs = apply_join_rules_with_pos(token_pos_pairs, join_rules or [])
+    tokens = [surface for surface, _pos in token_pos_pairs]
     if excluded_words:
         wordlist = normalize_wordlist(excluded_words)
         excluded = {word.casefold() if is_ascii(word) else word for word in wordlist["words"]}
@@ -688,7 +822,8 @@ def require_tokenizer(parent=None):
     if engine is None:
         message = (
             "No morphological tokenizer available.\n\n"
-            "Install/configure fugashi+ipadic or esupar. Regex fallback is disabled."
+            "Install/configure MeCab/IPADIC, fugashi+ipadic, or esupar. "
+            "Regex fallback is disabled."
         )
         if parent is not None:
             messagebox.showerror("Tokenizer unavailable", message, parent=parent)
@@ -697,13 +832,13 @@ def require_tokenizer(parent=None):
 
 
 def keep_token(token):
-    if len(token) < MIN_TOKEN_LEN:
-        return False
-    if token.casefold() in STOPWORDS:
-        return False
-    if re.fullmatch(r"[\W_]+|\d+", token):
-        return False
-    return True
+    """Reject only invalid tokenizer output, never user-selectable tokens.
+
+    Length and stopword choices belong to analysis settings/POS filtering.  In
+    particular this preserves one-character Japanese particles and auxiliaries
+    when a user explicitly asks to inspect them.
+    """
+    return bool(normalize_text(token)) and not bool(re.fullmatch(r"[\W_]+", normalize_text(token)))
 
 
 def source_document_id(path, suffix=""):
@@ -1092,7 +1227,7 @@ def vocabulary_entries(pages, pos_filter=None):
         unit_id = getattr(unit, "unit_id", f"{unit.path}:{unit.page}")
         document_id = getattr(unit, "document_id", str(unit.path.resolve()))
         for record in unit_token_records(unit):
-            if pos_filter and record["pos_kh"] not in pos_filter:
+            if not record_matches_pos_filter(record, pos_filter):
                 continue
             key = (record["lemma"], record["pos_kh"])
             entry = grouped.setdefault(
@@ -1167,7 +1302,7 @@ def vocabulary_statistics(pages, pos_filter=None):
         unit_id = getattr(unit, "unit_id", f"{unit.path}:{unit.page}")
         for record in unit_token_records(unit):
             total_tokens += 1
-            if pos_filter and record["pos_kh"] not in pos_filter:
+            if not record_matches_pos_filter(record, pos_filter):
                 continue
             analyzed_tokens += 1
             key = (record["lemma"], record["pos_kh"])
@@ -1255,7 +1390,7 @@ def token_kwic(
     for page in pages:
         records = unit_token_records(page)
         for index, record in enumerate(records):
-            if pos_filter and record["pos_kh"] not in pos_filter:
+            if not record_matches_pos_filter(record, pos_filter):
                 continue
             value = record_value(record, target)
             comparable = value.casefold() if is_ascii(value) else value
@@ -1547,22 +1682,28 @@ def join_compound_parts(left, right):
 
 
 def page_token_windows(page, join_rules=None, excluded_words=None, unit="Sliding window", window_size=100, pos_filter=None):
+    """Return token sequences for analysis units or sliding windows.
+
+    Callers that calculate binary association measures must derive a set from
+    each sequence.  Keeping the sequence here preserves true term frequency
+    for candidate selection, node weights, and Euclidean vectors.
+    """
     tokens = page_tokens(page, join_rules, excluded_words, pos_filter)
     if not tokens:
         return []
     if unit == "Page":
-        return [set(tokens)]
+        return [tokens]
 
     window_size = max(10, int(window_size))
     step = max(1, window_size // 2)
     windows = []
     if len(tokens) <= window_size:
-        return [set(tokens)]
+        return [tokens]
     for start in range(0, len(tokens), step):
         chunk = tokens[start : start + window_size]
         if len(chunk) < 2:
             continue
-        windows.append(set(chunk))
+        windows.append(chunk)
         if start + window_size >= len(tokens):
             break
     return windows
@@ -1575,6 +1716,8 @@ def score_cooccurrence(metric, pair_count, left_count, right_count, unit_count):
         return (2 * pair_count) / (left_count + right_count)
     if metric == "Cosine":
         return pair_count / math.sqrt(left_count * right_count)
+    if metric == "Simpson":
+        return pair_count / min(left_count, right_count)
     if metric == "PMI":
         return math.log2((pair_count * unit_count) / (left_count * right_count))
     if metric == "Normalized PMI":
@@ -1589,6 +1732,28 @@ def score_cooccurrence(metric, pair_count, left_count, right_count, unit_count):
     return pair_count / union_count if union_count else 0.0
 
 
+def euclidean_similarity(left_values, right_values):
+    """Return KH Coder's inverse, normalized Euclidean similarity.
+
+    KH Coder standardizes each word's unit-frequency vector before measuring
+    Euclidean distance, then turns the distance into a 0..1 similarity.  The
+    normalization keeps the value usable as an edge weight and for MSTs.
+    """
+    if not left_values or len(left_values) != len(right_values):
+        return 0.0
+
+    def z_scores(values):
+        mean = sum(values) / len(values)
+        variance = sum((value - mean) ** 2 for value in values) / len(values)
+        scale = math.sqrt(variance)
+        return [0.0 for _ in values] if scale == 0 else [(value - mean) / scale for value in values]
+
+    left = z_scores(left_values)
+    right = z_scores(right_values)
+    distance = math.sqrt(sum((a - b) ** 2 for a, b in zip(left, right)))
+    return 1.0 / (1.0 + distance)
+
+
 def cooccurrence_network(
     pages,
     top_terms=50,
@@ -1598,37 +1763,61 @@ def cooccurrence_network(
     max_term_percent=80.0,
     min_cooccurrences=2,
     metric="Jaccard",
-    unit="Sliding window",
+    unit=DEFAULT_COOCCURRENCE_UNIT,
     window_size=100,
     join_rules=None,
     excluded_words=None,
     pos_filter=None,
+    min_term_frequency=1,
+    max_term_frequency=None,
+    min_unit_frequency=1,
+    max_unit_frequency=None,
+    ignore_top_terms=0,
 ):
+    min_term_frequency = max(int(min_term_frequency), int(min_term_count))
     token_sets = []
+    token_counts = []
     term_units = defaultdict(set)
+    term_frequencies = Counter()
 
     source_pages = pages if unit == "Sliding window" else units_for_analysis(pages, unit)
     window_unit = unit if unit == "Sliding window" else "Page"
     for page in source_pages:
-        for tokens in page_token_windows(page, join_rules, excluded_words, window_unit, window_size, pos_filter):
-            if len(tokens) < 2:
+        for token_sequence in page_token_windows(page, join_rules, excluded_words, window_unit, window_size, pos_filter):
+            if len(token_sequence) < 2:
                 continue
             unit_index = len(token_sets)
+            # Jaccard and the other co-occurrence measures are binary by unit,
+            # while term frequency and Euclidean inputs retain multiplicity.
+            tokens = set(token_sequence)
             token_sets.append(tokens)
+            counts = Counter(token_sequence)
+            token_counts.append(counts)
             for token in tokens:
                 term_units[token].add(unit_index)
+            term_frequencies.update(counts)
 
     unit_count = len(token_sets)
     if unit_count == 0:
         return [], {}, {}
 
-    max_term_count = max(1, math.floor(unit_count * (max_term_percent / 100)))
-    node_weights = Counter({term: len(unit_ids) for term, unit_ids in term_units.items()})
+    max_term_count = max_term_frequency
+    if max_term_count is None:
+        max_term_count = float("inf")
+    max_unit_count = max_unit_frequency
+    if max_unit_count is None:
+        max_unit_count = max(1, math.floor(unit_count * (max_term_percent / 100)))
+    node_weights = Counter(term_frequencies)
     candidate_terms = [
         term
-        for term, count in node_weights.most_common()
-        if count >= min_term_count and count <= max_term_count
-    ][:top_terms]
+        for term, frequency in term_frequencies.most_common()
+        if frequency >= max(1, int(min_term_frequency))
+        and frequency <= max_term_count
+        and len(term_units[term]) >= max(1, int(min_unit_frequency))
+        and len(term_units[term]) <= max_unit_count
+    ]
+    if ignore_top_terms:
+        candidate_terms = candidate_terms[max(0, int(ignore_top_terms)) :]
     candidate_set = set(candidate_terms)
     pair_counts = Counter()
 
@@ -1641,19 +1830,34 @@ def cooccurrence_network(
     for (left, right), pair_count in pair_counts.items():
         if pair_count < min_cooccurrences:
             continue
-        score = score_cooccurrence(
-            metric,
-            pair_count,
-            len(term_units[left]),
-            len(term_units[right]),
-            unit_count,
-        )
+        if metric == "Euclid":
+            score = euclidean_similarity(
+                [counts.get(left, 0) for counts in token_counts],
+                [counts.get(right, 0) for counts in token_counts],
+            )
+        else:
+            score = score_cooccurrence(
+                metric,
+                pair_count,
+                len(term_units[left]),
+                len(term_units[right]),
+                unit_count,
+            )
         if score < min_score:
             continue
         edges.append(CooccurrenceEdge(left, right, score, pair_count, metric))
 
     edges.sort(key=lambda edge: (edge.score, edge.count), reverse=True)
     edges = edges[:top_edges]
+    edge_strength = Counter()
+    for edge in edges:
+        edge_strength[edge.left] += edge.score
+        edge_strength[edge.right] += edge.score
+    display_terms = sorted(
+        (term for term in edge_strength if term in candidate_set),
+        key=lambda term: (edge_strength[term], term_units[term], term_frequencies[term], term),
+        reverse=True,
+    )[: max(1, int(top_terms))]
     visible_terms = {term for edge in edges for term in (edge.left, edge.right)}
     visible_weights = {term: node_weights[term] for term in visible_terms}
     metadata = {
@@ -1662,6 +1866,16 @@ def cooccurrence_network(
         "unit": unit,
         "window_size": window_size,
         "pos_filter": list(pos_filter or []),
+        "candidate_terms": candidate_terms,
+        "candidate_count": len(candidate_terms),
+        "display_terms": display_terms,
+        "term_frequencies": dict(term_frequencies),
+        "unit_frequencies": {term: len(unit_ids) for term, unit_ids in term_units.items()},
+        "min_term_frequency": int(min_term_frequency),
+        "max_term_frequency": None if max_term_frequency is None else int(max_term_frequency),
+        "min_unit_frequency": int(min_unit_frequency),
+        "max_unit_frequency": None if max_unit_frequency is None else int(max_unit_frequency),
+        "ignore_top_terms": int(ignore_top_terms),
     }
     return edges, visible_weights, metadata
 
@@ -2324,6 +2538,10 @@ def save_project_db(path, data):
         settings = {
             "version": "1",
             "tokenizer_engine": data.get("tokenizer_engine", "fugashi"),
+            "tokenizer_signature": data.get(
+                "tokenizer_signature",
+                tokenizer_signature(data.get("tokenizer_engine", "fugashi")),
+            ),
             "search_term": data.get("search_term", ""),
             "context_chars": str(data.get("context_chars", 60)),
             "kwic_mode": data.get("kwic_mode", "Literal"),
@@ -2338,12 +2556,22 @@ def save_project_db(path, data):
             "top_terms": str(data.get("top_terms", 50)),
             "min_jaccard": str(data.get("min_jaccard", 0.05)),
             "cooc_metric": data.get("cooc_metric", "Jaccard"),
-            "cooc_unit": data.get("cooc_unit", "Page"),
+            "cooc_unit": data.get("cooc_unit", DEFAULT_COOCCURRENCE_UNIT),
             "cooc_window": str(data.get("cooc_window", 100)),
             "min_cooc": str(data.get("min_cooc", 2)),
             "min_term_count": str(data.get("min_term_count", 2)),
+            "max_term_count": str(data.get("max_term_count", 0)),
+            "min_unit_count": str(data.get("min_unit_count", 1)),
+            "max_unit_count": str(data.get("max_unit_count", 0)),
+            "ignore_top_terms": str(data.get("ignore_top_terms", 0)),
             "max_term_percent": str(data.get("max_term_percent", 80.0)),
             "top_edges": str(data.get("top_edges", 120)),
+            "network_color_mode": data.get("network_color_mode", "Modularity communities"),
+            "network_edge_width": "1" if data.get("network_edge_width") else "0",
+            "network_edge_labels": "1" if data.get("network_edge_labels") else "0",
+            "network_mst_highlight": "1" if data.get("network_mst_highlight", True) else "0",
+            "network_mst_only": "1" if data.get("network_mst_only") else "0",
+            "network_small_nodes": "1" if data.get("network_small_nodes") else "0",
             "cooc_pos_filter_json": json_dumps(data.get("cooc_pos_filter", DEFAULT_COOCCURRENCE_POS)),
             "termfreq_pos_filter_json": json_dumps(data.get("termfreq_pos_filter", DEFAULT_TERM_FREQUENCY_POS)),
             "frequency_mode": data.get("frequency_mode", "Term frequency"),
@@ -2556,6 +2784,9 @@ def load_project_db(path):
                     "conj_form": conj_form,
                 }
             )
+        for records in token_rows.values():
+            for record in records:
+                enrich_token_record(record)
         metadata = {
             path: {"title": title, "author": author}
             for path, title, author in conn.execute("SELECT path, title, author FROM document_metadata")
@@ -2611,14 +2842,21 @@ def load_project_db(path):
             reference_start,
         ) in text_unit_rows
     ]
+    stored_engine = settings.get("tokenizer_engine", "fugashi")
+    stored_signature = settings.get("tokenizer_signature", "")
+    tokens_are_current = stored_signature == tokenizer_signature(stored_engine)
     for page in pages:
         records = token_rows.get(page.unit_id)
-        if records:
+        if records and tokens_are_current:
             page._token_records = records
+        elif not tokens_are_current:
+            page.tokens = None
+            page.token_pos = None
 
     return {
         "pdf_paths": pdf_paths,
-        "tokenizer_engine": settings.get("tokenizer_engine", "fugashi"),
+        "tokenizer_engine": stored_engine,
+        "tokenizer_signature": stored_signature,
         "search_term": settings.get("search_term", ""),
         "context_chars": int(settings.get("context_chars", 60)),
         "kwic_mode": settings.get("kwic_mode", "Literal"),
@@ -2633,12 +2871,24 @@ def load_project_db(path):
         "top_terms": int(settings.get("top_terms", 50)),
         "min_jaccard": float(settings.get("min_jaccard", 0.05)),
         "cooc_metric": settings.get("cooc_metric", "Jaccard"),
-        "cooc_unit": settings.get("cooc_unit", "Page"),
+        # Existing projects which explicitly saved Page keep that selection;
+        # projects without this setting use the sentence-level default.
+        "cooc_unit": settings.get("cooc_unit", DEFAULT_COOCCURRENCE_UNIT),
         "cooc_window": int(settings.get("cooc_window", 100)),
         "min_cooc": int(settings.get("min_cooc", 2)),
         "min_term_count": int(settings.get("min_term_count", 2)),
+        "max_term_count": int(settings.get("max_term_count", 0)),
+        "min_unit_count": int(settings.get("min_unit_count", 1)),
+        "max_unit_count": int(settings.get("max_unit_count", 0)),
+        "ignore_top_terms": int(settings.get("ignore_top_terms", 0)),
         "max_term_percent": float(settings.get("max_term_percent", 80.0)),
         "top_edges": int(settings.get("top_edges", 120)),
+        "network_color_mode": settings.get("network_color_mode", "Modularity communities"),
+        "network_edge_width": settings.get("network_edge_width", "0") == "1",
+        "network_edge_labels": settings.get("network_edge_labels", "0") == "1",
+        "network_mst_highlight": settings.get("network_mst_highlight", "1") == "1",
+        "network_mst_only": settings.get("network_mst_only", "0") == "1",
+        "network_small_nodes": settings.get("network_small_nodes", "0") == "1",
         "cooc_pos_filter": json_loads(settings.get("cooc_pos_filter_json", json_dumps(DEFAULT_COOCCURRENCE_POS))),
         "termfreq_pos_filter": json_loads(
             settings.get("termfreq_pos_filter_json", json_dumps(DEFAULT_TERM_FREQUENCY_POS))
@@ -2748,6 +2998,13 @@ class KWICApp(tk.Tk):
             top,
             text="fugashi",
             value="fugashi",
+            variable=self.tokenizer_engine_var,
+            command=self.set_tokenizer_from_ui,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Radiobutton(
+            top,
+            text="MeCab",
+            value="mecab",
             variable=self.tokenizer_engine_var,
             command=self.set_tokenizer_from_ui,
         ).pack(side=tk.LEFT, padx=(6, 0))
@@ -2886,12 +3143,22 @@ class KWICApp(tk.Tk):
 
         self.min_jaccard_var = tk.DoubleVar(value=0.05)
         self.cooc_metric_var = tk.StringVar(value="Jaccard")
-        self.cooc_unit_var = tk.StringVar(value="Page")
+        self.cooc_unit_var = tk.StringVar(value=DEFAULT_COOCCURRENCE_UNIT)
         self.cooc_window_var = tk.IntVar(value=100)
         self.min_cooc_var = tk.IntVar(value=2)
         self.min_term_count_var = tk.IntVar(value=2)
+        self.max_term_count_var = tk.IntVar(value=0)
+        self.min_unit_count_var = tk.IntVar(value=1)
+        self.max_unit_count_var = tk.IntVar(value=0)
+        self.ignore_top_terms_var = tk.IntVar(value=0)
         self.max_term_percent_var = tk.DoubleVar(value=80.0)
         self.top_edges_var = tk.IntVar(value=120)
+        self.network_color_mode_var = tk.StringVar(value="Modularity communities")
+        self.network_edge_width_var = tk.BooleanVar(value=False)
+        self.network_edge_labels_var = tk.BooleanVar(value=False)
+        self.network_mst_highlight_var = tk.BooleanVar(value=True)
+        self.network_mst_only_var = tk.BooleanVar(value=False)
+        self.network_small_nodes_var = tk.BooleanVar(value=False)
         self.cooc_pos_filter = list(DEFAULT_COOCCURRENCE_POS)
         self.termfreq_pos_filter = list(DEFAULT_TERM_FREQUENCY_POS)
         self.frequency_mode_var = tk.StringVar(value="Term frequency")
@@ -2999,12 +3266,22 @@ class KWICApp(tk.Tk):
         self.top_terms_var.set(50)
         self.min_jaccard_var.set(0.05)
         self.cooc_metric_var.set("Jaccard")
-        self.cooc_unit_var.set("Page")
+        self.cooc_unit_var.set(DEFAULT_COOCCURRENCE_UNIT)
         self.cooc_window_var.set(100)
         self.min_cooc_var.set(2)
         self.min_term_count_var.set(2)
+        self.max_term_count_var.set(0)
+        self.min_unit_count_var.set(1)
+        self.max_unit_count_var.set(0)
+        self.ignore_top_terms_var.set(0)
         self.max_term_percent_var.set(80.0)
         self.top_edges_var.set(120)
+        self.network_color_mode_var.set("Modularity communities")
+        self.network_edge_width_var.set(False)
+        self.network_edge_labels_var.set(False)
+        self.network_mst_highlight_var.set(True)
+        self.network_mst_only_var.set(False)
+        self.network_small_nodes_var.set(False)
         self.cooc_pos_filter = list(DEFAULT_COOCCURRENCE_POS)
         self.termfreq_pos_filter = list(DEFAULT_TERM_FREQUENCY_POS)
         self.frequency_mode_var.set("Term frequency")
@@ -3059,12 +3336,22 @@ class KWICApp(tk.Tk):
         self.top_terms_var.set(int(data.get("top_terms", 50)))
         self.min_jaccard_var.set(float(data.get("min_jaccard", 0.05)))
         self.cooc_metric_var.set(data.get("cooc_metric", "Jaccard"))
-        self.cooc_unit_var.set(data.get("cooc_unit", "Page"))
+        self.cooc_unit_var.set(data.get("cooc_unit", DEFAULT_COOCCURRENCE_UNIT))
         self.cooc_window_var.set(int(data.get("cooc_window", 100)))
         self.min_cooc_var.set(int(data.get("min_cooc", 2)))
         self.min_term_count_var.set(int(data.get("min_term_count", 2)))
+        self.max_term_count_var.set(int(data.get("max_term_count", 0)))
+        self.min_unit_count_var.set(int(data.get("min_unit_count", 1)))
+        self.max_unit_count_var.set(int(data.get("max_unit_count", 0)))
+        self.ignore_top_terms_var.set(int(data.get("ignore_top_terms", 0)))
         self.max_term_percent_var.set(float(data.get("max_term_percent", 80.0)))
         self.top_edges_var.set(int(data.get("top_edges", 120)))
+        self.network_color_mode_var.set(data.get("network_color_mode", "Modularity communities"))
+        self.network_edge_width_var.set(bool(data.get("network_edge_width", False)))
+        self.network_edge_labels_var.set(bool(data.get("network_edge_labels", False)))
+        self.network_mst_highlight_var.set(bool(data.get("network_mst_highlight", True)))
+        self.network_mst_only_var.set(bool(data.get("network_mst_only", False)))
+        self.network_small_nodes_var.set(bool(data.get("network_small_nodes", False)))
         self.cooc_pos_filter = [
             pos for pos in data.get("cooc_pos_filter", DEFAULT_COOCCURRENCE_POS) if pos in POS_CATEGORIES
         ] or list(DEFAULT_COOCCURRENCE_POS)
@@ -3162,8 +3449,18 @@ class KWICApp(tk.Tk):
             "cooc_window": int(self.cooc_window_var.get()),
             "min_cooc": int(self.min_cooc_var.get()),
             "min_term_count": int(self.min_term_count_var.get()),
+            "max_term_count": int(self.max_term_count_var.get()),
+            "min_unit_count": int(self.min_unit_count_var.get()),
+            "max_unit_count": int(self.max_unit_count_var.get()),
+            "ignore_top_terms": int(self.ignore_top_terms_var.get()),
             "max_term_percent": float(self.max_term_percent_var.get()),
             "top_edges": int(self.top_edges_var.get()),
+            "network_color_mode": self.network_color_mode_var.get(),
+            "network_edge_width": bool(self.network_edge_width_var.get()),
+            "network_edge_labels": bool(self.network_edge_labels_var.get()),
+            "network_mst_highlight": bool(self.network_mst_highlight_var.get()),
+            "network_mst_only": bool(self.network_mst_only_var.get()),
+            "network_small_nodes": bool(self.network_small_nodes_var.get()),
             "cooc_pos_filter": self.cooc_pos_filter,
             "termfreq_pos_filter": self.termfreq_pos_filter,
             "frequency_mode": self.frequency_mode_var.get(),
@@ -4223,6 +4520,10 @@ class KWICApp(tk.Tk):
         self.cooc_window_var.set(settings["window_size"])
         self.min_cooc_var.set(settings["min_cooccurrences"])
         self.min_term_count_var.set(settings["min_term_count"])
+        self.max_term_count_var.set(settings["max_term_count"])
+        self.min_unit_count_var.set(settings["min_unit_count"])
+        self.max_unit_count_var.set(settings["max_unit_count"])
+        self.ignore_top_terms_var.set(settings["ignore_top_terms"])
         self.max_term_percent_var.set(settings["max_term_percent"])
         self.top_edges_var.set(settings["top_edges"])
         self.cooc_pos_filter = list(settings["pos_filter"])
@@ -4235,6 +4536,10 @@ class KWICApp(tk.Tk):
         top_edges = max(1, int(settings["top_edges"]))
         min_cooc = max(1, int(settings["min_cooccurrences"]))
         min_term_count = max(1, int(settings["min_term_count"]))
+        max_term_count = max(0, int(settings["max_term_count"])) or None
+        min_unit_count = max(1, int(settings["min_unit_count"]))
+        max_unit_count = max(0, int(settings["max_unit_count"])) or None
+        ignore_top_terms = max(0, int(settings["ignore_top_terms"]))
         max_term_percent = max(1.0, min(100.0, float(settings["max_term_percent"])))
         unit = settings["unit"]
         window_size = max(10, int(settings["window_size"]))
@@ -4254,6 +4559,11 @@ class KWICApp(tk.Tk):
                 join_rules=self.join_rules,
                 excluded_words=self.exclude_words,
                 pos_filter=pos_filter,
+                min_term_frequency=min_term_count,
+                max_term_frequency=max_term_count,
+                min_unit_frequency=min_unit_count,
+                max_unit_frequency=max_unit_count,
+                ignore_top_terms=ignore_top_terms,
             )
         except RuntimeError as exc:
             messagebox.showerror("Tokenizer unavailable", str(exc), parent=self)
@@ -4266,6 +4576,12 @@ class KWICApp(tk.Tk):
             node_weights,
             metadata,
             min_score,
+            color_mode=settings["color_mode"],
+            edge_width=settings["edge_width"],
+            edge_labels=settings["edge_labels"],
+            mst_highlight=settings["mst_highlight"],
+            mst_only=settings["mst_only"],
+            small_nodes=settings["small_nodes"],
         )
         self.status_var.set(f"Co-occurrence network ready ({tokenizer}).")
 
@@ -5556,7 +5872,7 @@ class CooccurrenceSettingsWindow(tk.Toplevel):
         super().__init__(parent)
         self.parent = parent
         self.title("Co-occurrence Settings")
-        self.geometry("760x640")
+        self.geometry("860x920")
         self.resizable(True, True)
         self.pos_vars = {}
         self._build_ui()
@@ -5585,7 +5901,7 @@ class CooccurrenceSettingsWindow(tk.Toplevel):
         ttk.Combobox(
             grid,
             textvariable=self.metric_var,
-            values=["Jaccard", "Dice", "Cosine", "PMI", "Normalized PMI"],
+            values=COOCCURRENCE_METRICS,
             state="readonly",
             width=22,
         ).grid(row=1, column=1, sticky=tk.W, pady=4)
@@ -5606,6 +5922,10 @@ class CooccurrenceSettingsWindow(tk.Toplevel):
             ("Min score", "min_score", self.parent.min_jaccard_var.get(), -10.0, 10.0, 0.01),
             ("Min co-occurrences", "min_cooccurrences", self.parent.min_cooc_var.get(), 1, 100, 1),
             ("Min term frequency", "min_term_count", self.parent.min_term_count_var.get(), 1, 500, 1),
+            ("Max term frequency (0 = no limit)", "max_term_count", self.parent.max_term_count_var.get(), 0, 100000, 10),
+            ("Min analysis-unit frequency", "min_unit_count", self.parent.min_unit_count_var.get(), 1, 100000, 1),
+            ("Max analysis-unit frequency (0 = no limit)", "max_unit_count", self.parent.max_unit_count_var.get(), 0, 100000, 10),
+            ("Ignore most frequent terms", "ignore_top_terms", self.parent.ignore_top_terms_var.get(), 0, 500, 1),
             ("Max term coverage %", "max_term_percent", self.parent.max_term_percent_var.get(), 1.0, 100.0, 5.0),
             ("Window size", "window_size", self.parent.cooc_window_var.get(), 20, 1000, 20),
         ]
@@ -5624,6 +5944,38 @@ class CooccurrenceSettingsWindow(tk.Toplevel):
             ).grid(row=row, column=1, sticky=tk.W, pady=4)
 
         grid.columnconfigure(1, weight=1)
+
+        network_frame = ttk.LabelFrame(outer, text="Network display", padding=8)
+        network_frame.pack(fill=tk.X, pady=(12, 0))
+        ttk.Label(network_frame, text="Color / grouping").grid(row=0, column=0, sticky=tk.W, pady=3)
+        self.color_mode_var = tk.StringVar(value=self.parent.network_color_mode_var.get())
+        ttk.Combobox(
+            network_frame,
+            textvariable=self.color_mode_var,
+            values=NETWORK_COLOR_MODES,
+            state="readonly",
+            width=28,
+        ).grid(row=0, column=1, sticky=tk.W, pady=3)
+        self.edge_width_var = tk.BooleanVar(value=self.parent.network_edge_width_var.get())
+        self.edge_labels_var = tk.BooleanVar(value=self.parent.network_edge_labels_var.get())
+        self.mst_highlight_var = tk.BooleanVar(value=self.parent.network_mst_highlight_var.get())
+        self.mst_only_var = tk.BooleanVar(value=self.parent.network_mst_only_var.get())
+        self.small_nodes_var = tk.BooleanVar(value=self.parent.network_small_nodes_var.get())
+        ttk.Checkbutton(network_frame, text="Strong edges are thicker", variable=self.edge_width_var).grid(
+            row=1, column=0, sticky=tk.W, pady=3
+        )
+        ttk.Checkbutton(network_frame, text="Show edge coefficients", variable=self.edge_labels_var).grid(
+            row=1, column=1, sticky=tk.W, pady=3
+        )
+        ttk.Checkbutton(network_frame, text="Highlight Prim minimum spanning tree", variable=self.mst_highlight_var).grid(
+            row=2, column=0, sticky=tk.W, pady=3
+        )
+        ttk.Checkbutton(network_frame, text="Draw MST only", variable=self.mst_only_var).grid(
+            row=2, column=1, sticky=tk.W, pady=3
+        )
+        ttk.Checkbutton(network_frame, text="Use small circles for nodes", variable=self.small_nodes_var).grid(
+            row=3, column=0, sticky=tk.W, pady=3
+        )
 
         pos_frame = ttk.LabelFrame(outer, text="Word types from tokenizer", padding=10)
         pos_frame.pack(fill=tk.BOTH, expand=True, pady=(12, 8))
@@ -5674,9 +6026,19 @@ class CooccurrenceSettingsWindow(tk.Toplevel):
             "min_score": float(self.numeric_vars["min_score"].get()),
             "min_cooccurrences": int(self.numeric_vars["min_cooccurrences"].get()),
             "min_term_count": int(self.numeric_vars["min_term_count"].get()),
+            "max_term_count": int(self.numeric_vars["max_term_count"].get()),
+            "min_unit_count": int(self.numeric_vars["min_unit_count"].get()),
+            "max_unit_count": int(self.numeric_vars["max_unit_count"].get()),
+            "ignore_top_terms": int(self.numeric_vars["ignore_top_terms"].get()),
             "max_term_percent": float(self.numeric_vars["max_term_percent"].get()),
             "window_size": int(self.numeric_vars["window_size"].get()),
             "pos_filter": pos_filter,
+            "color_mode": self.color_mode_var.get(),
+            "edge_width": bool(self.edge_width_var.get()),
+            "edge_labels": bool(self.edge_labels_var.get()),
+            "mst_highlight": bool(self.mst_highlight_var.get()),
+            "mst_only": bool(self.mst_only_var.get()),
+            "small_nodes": bool(self.small_nodes_var.get()),
         }
 
     def create_network(self):
@@ -5771,7 +6133,22 @@ class CodeFrequencyWindow(tk.Toplevel):
 class CooccurrenceWindow(tk.Toplevel):
     PALETTE = ["#4e79a7", "#f28e2b", "#59a14f", "#e15759", "#b07aa1", "#76b7b2", "#edc949", "#9c755f"]
 
-    def __init__(self, parent, title, pages, edges, node_weights, metadata, min_score):
+    def __init__(
+        self,
+        parent,
+        title,
+        pages,
+        edges,
+        node_weights,
+        metadata,
+        min_score,
+        color_mode="Modularity communities",
+        edge_width=False,
+        edge_labels=False,
+        mst_highlight=True,
+        mst_only=False,
+        small_nodes=False,
+    ):
         super().__init__(parent)
         self.title(f"{metadata['metric']} Co-occurrence - {title}")
         self.geometry("1200x760")
@@ -5780,8 +6157,14 @@ class CooccurrenceWindow(tk.Toplevel):
         self.node_weights = node_weights
         self.metadata = metadata
         self.min_score = min_score
+        self.color_mode = color_mode
+        self.edge_width = edge_width
+        self.edge_labels = edge_labels
+        self.mst_highlight = mst_highlight
+        self.small_nodes = small_nodes
         self.edge_item_ids = {}
-        self.mst_only_var = tk.BooleanVar(value=False)
+        self.mst_only_var = tk.BooleanVar(value=mst_only)
+        self.node_item_ids = {}
         self._build_ui(title)
 
     def _build_ui(self, title):
@@ -5791,7 +6174,8 @@ class CooccurrenceWindow(tk.Toplevel):
             toolbar,
             text=(
                 f"{title} - {self.metadata['metric']} >= {self.min_score:.2f}; "
-                f"{self.metadata['unit']} units: {self.metadata['unit_count']}"
+                f"{self.metadata['unit']} units: {self.metadata['unit_count']}; "
+                f"{self.metadata.get('candidate_count', len(self.node_weights))} terms"
             ),
         ).pack(side=tk.LEFT)
         ttk.Checkbutton(
@@ -5801,6 +6185,8 @@ class CooccurrenceWindow(tk.Toplevel):
             command=self.refresh_edge_view,
         ).pack(side=tk.LEFT, padx=(12, 0))
         ttk.Button(toolbar, text="Export GraphML", command=self.export_graphml).pack(side=tk.RIGHT)
+        ttk.Button(toolbar, text="Export Pajek", command=self.export_pajek).pack(side=tk.RIGHT, padx=(0, 6))
+        ttk.Button(toolbar, text="Export HTML", command=self.export_html).pack(side=tk.RIGHT, padx=(0, 6))
         ttk.Button(toolbar, text="Export CSV", command=self.export_csv).pack(side=tk.RIGHT, padx=(0, 6))
 
         main = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
@@ -5836,28 +6222,22 @@ class CooccurrenceWindow(tk.Toplevel):
 
         self.after(100, self.draw_network)
 
-    def visible_edges(self):
-        if not self.mst_only_var.get() or len(self.edges) <= 1:
-            return self.edges
-
-        visible_nodes = {term for term, _weight in Counter(self.node_weights).most_common(40)}
-        candidates = [edge for edge in self.edges if edge.left in visible_nodes and edge.right in visible_nodes]
-        if len(candidates) <= 1:
-            return candidates
-
+    def mst_edges(self, edges=None):
+        edges = list(self.edges if edges is None else edges)
+        if len(edges) <= 1:
+            return edges
         if nx is not None:
             graph = nx.Graph()
-            max_score = max(edge.score for edge in candidates)
-            for edge in candidates:
+            for edge in edges:
                 graph.add_edge(
                     edge.left,
                     edge.right,
-                    distance=(max_score - edge.score) + 0.000001,
+                    distance=(max(item.score for item in edges) - edge.score) + 0.000001,
                     score=edge.score,
                 )
             tree = nx.minimum_spanning_tree(graph, weight="distance")
             keep = {tuple(sorted((left, right))) for left, right in tree.edges()}
-            return [edge for edge in candidates if tuple(sorted((edge.left, edge.right))) in keep]
+            return [edge for edge in edges if tuple(sorted((edge.left, edge.right))) in keep]
 
         parent = {}
 
@@ -5869,7 +6249,7 @@ class CooccurrenceWindow(tk.Toplevel):
             return node
 
         kept = []
-        for edge in sorted(candidates, key=lambda item: item.score, reverse=True):
+        for edge in sorted(edges, key=lambda item: item.score, reverse=True):
             left_root = find(edge.left)
             right_root = find(edge.right)
             if left_root == right_root:
@@ -5877,6 +6257,11 @@ class CooccurrenceWindow(tk.Toplevel):
             parent[right_root] = left_root
             kept.append(edge)
         return kept
+
+    def visible_edges(self):
+        if not self.mst_only_var.get():
+            return self.edges
+        return self.mst_edges(self.edges)
 
     def refresh_edge_table(self):
         self.edge_item_ids = {}
@@ -5902,7 +6287,13 @@ class CooccurrenceWindow(tk.Toplevel):
             for node, weight in self.node_weights.items():
                 graph.add_node(node, weight=weight)
             for edge in edges:
-                graph.add_edge(edge.left, edge.right, weight=edge.score, count=edge.count)
+                graph.add_edge(
+                    edge.left,
+                    edge.right,
+                    weight=edge.score,
+                    count=edge.count,
+                    distance=1.0 / max(edge.score, 0.000001),
+                )
             return graph
 
         graph = defaultdict(set)
@@ -5911,33 +6302,85 @@ class CooccurrenceWindow(tk.Toplevel):
             graph[edge.right].add(edge.left)
         return graph
 
-    def community_colors(self, nodes, edges):
-        colors = {}
-        if nx is not None:
+    def visible_nodes(self, edges=None):
+        edges = self.visible_edges() if edges is None else edges
+        connected = {term for edge in edges for term in (edge.left, edge.right)}
+        ordered = self.metadata.get("display_terms") or self.metadata.get("candidate_terms") or list(self.node_weights)
+        if self.small_nodes:
+            return [term for term in ordered if term in self.node_weights][:120]
+        return [term for term in ordered if term in connected][:120]
+
+    @staticmethod
+    def _blend_color(value, low="#f5f5f5", high="#7f0000"):
+        value = max(0.0, min(1.0, value))
+        low_rgb = tuple(int(low[index : index + 2], 16) for index in (1, 3, 5))
+        high_rgb = tuple(int(high[index : index + 2], 16) for index in (1, 3, 5))
+        rgb = tuple(round(a + (b - a) * value) for a, b in zip(low_rgb, high_rgb))
+        return "#%02x%02x%02x" % rgb
+
+    def community_memberships(self, nodes, edges):
+        graph = self.graph(edges)
+        if nx is None:
+            groups = []
+            unseen = set(nodes)
+            while unseen:
+                start = unseen.pop()
+                group = {start}
+                stack = [start]
+                while stack:
+                    current = stack.pop()
+                    neighbours = graph[current] if isinstance(graph, defaultdict) else graph.neighbors(current)
+                    for neighbour in neighbours:
+                        if neighbour in unseen:
+                            unseen.remove(neighbour)
+                            group.add(neighbour)
+                            stack.append(neighbour)
+                groups.append(group)
+            return groups
+
+        mode = self.color_mode
+        try:
+            if mode == "Random-walk communities":
+                return list(nx.algorithms.community.asyn_lpa_communities(graph, weight="weight", seed=42))
+            if mode == "Betweenness communities":
+                generator = nx.algorithms.community.girvan_newman(graph)
+                return [set(group) for group in next(generator)]
+            return [set(group) for group in nx.algorithms.community.greedy_modularity_communities(graph, weight="weight")]
+        except Exception:
+            return [set(group) for group in nx.connected_components(graph)]
+
+    def node_colors(self, nodes, edges):
+        if self.color_mode == "None":
+            return {node: "#bdbdbd" for node in nodes}
+        centrality_modes = {
+            "Betweenness centrality": "betweenness",
+            "Degree centrality": "degree",
+            "Eigenvector centrality": "eigenvector",
+        }
+        if self.color_mode in centrality_modes and nx is not None:
             graph = self.graph(edges)
             try:
-                communities = nx.algorithms.community.greedy_modularity_communities(graph, weight="weight")
+                if centrality_modes[self.color_mode] == "betweenness":
+                    values = nx.betweenness_centrality(graph, weight="distance", normalized=True)
+                elif centrality_modes[self.color_mode] == "degree":
+                    values = dict(graph.degree(weight=None))
+                else:
+                    values = nx.eigenvector_centrality(graph, weight="weight", max_iter=1000)
+                maximum = max((values.get(node, 0.0) for node in nodes), default=0.0)
+                return {
+                    node: self._blend_color(values.get(node, 0.0) / maximum if maximum else 0.0)
+                    for node in nodes
+                }
             except Exception:
-                communities = nx.connected_components(graph)
-            for index, community in enumerate(communities):
+                pass
+
+        colors = {}
+        if self.color_mode in {"Modularity communities", "Random-walk communities", "Betweenness communities"}:
+            for index, community in enumerate(self.community_memberships(nodes, edges)):
                 color = self.PALETTE[index % len(self.PALETTE)]
                 for node in community:
                     colors[node] = color
-            return colors
-
-        graph = self.graph(edges)
-        for component_index, node in enumerate(nodes):
-            if node in colors:
-                continue
-            color = self.PALETTE[component_index % len(self.PALETTE)]
-            stack = [node]
-            while stack:
-                current = stack.pop()
-                if current in colors:
-                    continue
-                colors[current] = color
-                stack.extend(graph[current] - set(colors))
-        return colors
+        return {node: colors.get(node, "#bdbdbd") for node in nodes}
 
     def layout_positions(self, nodes, edges, width, height):
         if nx is not None and edges:
@@ -6014,6 +6457,7 @@ class CooccurrenceWindow(tk.Toplevel):
 
     def draw_network(self):
         self.canvas.delete("all")
+        self.node_item_ids = {}
         edges = self.visible_edges()
         if not edges:
             self.canvas.create_text(20, 20, anchor=tk.NW, text="No co-occurrences found.")
@@ -6022,14 +6466,14 @@ class CooccurrenceWindow(tk.Toplevel):
         width = max(self.canvas.winfo_width(), 600)
         height = max(self.canvas.winfo_height(), 500)
 
-        graph_nodes = {term for edge in edges for term in (edge.left, edge.right)}
-        nodes = [term for term, _weight in Counter(self.node_weights).most_common(40) if term in graph_nodes]
-        node_colors = self.community_colors(nodes, edges)
+        nodes = self.visible_nodes(edges)
+        node_colors = self.node_colors(nodes, edges)
         positions = self.layout_positions(nodes, edges, width, height)
 
         visible = set(nodes)
         max_score = max((edge.score for edge in edges), default=1)
         min_score = min((edge.score for edge in edges), default=0)
+        mst = {tuple(sorted((edge.left, edge.right))) for edge in self.mst_edges(self.edges)}
         for edge in edges:
             if edge.left not in visible or edge.right not in visible:
                 continue
@@ -6039,15 +6483,40 @@ class CooccurrenceWindow(tk.Toplevel):
                 edge_strength = 1
             else:
                 edge_strength = (edge.score - min_score) / (max_score - min_score)
-            width_px = 1 + edge_strength * 6
-            fill = "#4b647f" if edge_strength > 0.7 else "#93a9bf"
-            self.canvas.create_line(x1, y1, x2, y2, fill=fill, width=width_px)
+            is_mst = tuple(sorted((edge.left, edge.right))) in mst
+            width_px = (1.5 + edge_strength * 5) if self.edge_width else 1.5
+            if self.mst_highlight and is_mst:
+                width_px += 2
+            fill = "#333333" if self.mst_highlight and is_mst else ("#4b647f" if edge_strength > 0.7 else "#93a9bf")
+            dash = None
+            if self.color_mode in {"Modularity communities", "Random-walk communities", "Betweenness communities"}:
+                memberships = self.community_memberships(nodes, edges)
+                left_group = next((index for index, group in enumerate(memberships) if edge.left in group), None)
+                right_group = next((index for index, group in enumerate(memberships) if edge.right in group), None)
+                if left_group != right_group:
+                    dash = (4, 4)
+            self.canvas.create_line(x1, y1, x2, y2, fill=fill, width=width_px, dash=dash)
+            if self.edge_labels:
+                label_id = self.canvas.create_text(
+                    (x1 + x2) / 2,
+                    (y1 + y2) / 2,
+                    text=f"{edge.score:.3f}",
+                    fill="#333333",
+                    font=("TkDefaultFont", 8),
+                )
+                bbox = self.canvas.bbox(label_id)
+                if bbox:
+                    rect_id = self.canvas.create_rectangle(
+                        bbox[0] - 2, bbox[1] - 1, bbox[2] + 2, bbox[3] + 1,
+                        fill="white", outline="",
+                    )
+                    self.canvas.tag_lower(rect_id, label_id)
 
         max_weight = max(self.node_weights.values(), default=1)
         for node in nodes:
             x, y = positions[node]
-            node_radius = 6 + (self.node_weights[node] / max_weight) * 13
-            self.canvas.create_oval(
+            node_radius = 6 if self.small_nodes else 6 + (self.node_weights[node] / max_weight) * 13
+            oval_id = self.canvas.create_oval(
                 x - node_radius,
                 y - node_radius,
                 x + node_radius,
@@ -6056,6 +6525,8 @@ class CooccurrenceWindow(tk.Toplevel):
                 outline="#333333",
                 width=2,
             )
+            self.node_item_ids[oval_id] = node
+            self.canvas.tag_bind(oval_id, "<Double-1>", lambda _event, term=node: self.show_node_examples(term))
             label_y = y + node_radius + 14
             label_id = self.canvas.create_text(x, label_y, text=node, fill="#222222", font=("TkDefaultFont", 10))
             bbox = self.canvas.bbox(label_id)
@@ -6069,6 +6540,27 @@ class CooccurrenceWindow(tk.Toplevel):
                     outline="#dddddd",
                 )
                 self.canvas.tag_lower(rect_id, label_id)
+
+    def show_node_examples(self, term):
+        examples = []
+        pattern = re.compile(re.escape(term), re.IGNORECASE if is_ascii(term) else 0)
+        for page in self.pages:
+            match = pattern.search(page.text)
+            if not match:
+                continue
+            start = max(0, match.start() - 120)
+            end = min(len(page.text), match.end() + 120)
+            examples.append(
+                {
+                    "title": result_document_title(page),
+                    "author": result_document_author(page),
+                    "page": page.page,
+                    "snippet": page.text[start:end].strip(),
+                }
+            )
+            if len(examples) >= 25:
+                break
+        NodeExamplesWindow(self, term, examples)
 
     def show_selected_edge_examples(self, _event=None):
         selection = self.tree.selection()
@@ -6090,7 +6582,11 @@ class CooccurrenceWindow(tk.Toplevel):
             return
         with open(output_path, "w", encoding="utf-8", newline="") as out:
             writer = csv.writer(out)
-            writer.writerow(["term_a", "term_b", "metric", "score", "cooccurring_units", "unit", "unit_count"])
+            writer.writerow([
+                "term_a", "term_b", "metric", "score", "cooccurring_units",
+                "term_a_frequency", "term_b_frequency", "term_a_unit_frequency",
+                "term_b_unit_frequency", "unit", "unit_count",
+            ])
             for edge in self.visible_edges():
                 writer.writerow(
                     [
@@ -6099,10 +6595,75 @@ class CooccurrenceWindow(tk.Toplevel):
                         edge.metric,
                         f"{edge.score:.6f}",
                         edge.count,
+                        self.metadata.get("term_frequencies", {}).get(edge.left, self.node_weights.get(edge.left, 0)),
+                        self.metadata.get("term_frequencies", {}).get(edge.right, self.node_weights.get(edge.right, 0)),
+                        self.metadata.get("unit_frequencies", {}).get(edge.left, 0),
+                        self.metadata.get("unit_frequencies", {}).get(edge.right, 0),
                         self.metadata["unit"],
                         self.metadata["unit_count"],
                     ]
                 )
+
+    def _export_nodes(self, edges=None):
+        edges = self.visible_edges() if edges is None else edges
+        connected = {term for edge in edges for term in (edge.left, edge.right)}
+        if self.small_nodes:
+            nodes = [term for term in self.metadata.get("display_terms", self.metadata.get("candidate_terms", [])) if term in self.node_weights]
+        else:
+            nodes = [term for term in self.metadata.get("display_terms", self.metadata.get("candidate_terms", [])) if term in connected]
+        return nodes or sorted(connected)
+
+    def export_pajek(self):
+        output_path = filedialog.asksaveasfilename(title="Save Pajek network", defaultextension=".net")
+        if not output_path:
+            return
+        edges = self.visible_edges()
+        nodes = self._export_nodes(edges)
+        node_ids = {node: index for index, node in enumerate(nodes, start=1)}
+        with open(output_path, "w", encoding="utf-8") as out:
+            out.write(f"*Vertices {len(nodes)}\n")
+            for node, node_id in node_ids.items():
+                label = node.replace('"', "'")
+                out.write(f'{node_id} "{label}"\n')
+            out.write("*Edges\n")
+            for edge in edges:
+                if edge.left in node_ids and edge.right in node_ids:
+                    out.write(f"{node_ids[edge.left]} {node_ids[edge.right]} {edge.score:.8f}\n")
+
+    def export_html(self):
+        output_path = filedialog.asksaveasfilename(title="Save interactive HTML network", defaultextension=".html")
+        if not output_path:
+            return
+        edges = self.visible_edges()
+        nodes = self._export_nodes(edges)
+        node_ids = {node: index for index, node in enumerate(nodes)}
+        payload = {
+            "nodes": [
+                {"id": index, "name": node, "frequency": self.node_weights.get(node, 0)}
+                for node, index in node_ids.items()
+            ],
+            "links": [
+                {"source": node_ids[edge.left], "target": node_ids[edge.right], "score": edge.score}
+                for edge in edges if edge.left in node_ids and edge.right in node_ids
+            ],
+            "metric": self.metadata["metric"],
+        }
+        data = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+        html_document = f'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Co-occurrence network</title>
+<style>body{{font-family:system-ui,sans-serif;margin:0;background:#fff;color:#222}}#meta{{padding:12px;border-bottom:1px solid #ddd}}svg{{width:100vw;height:calc(100vh - 52px);display:block}}line{{stroke:#a0a0a0}}circle{{stroke:#333;stroke-width:1.5;fill:#4e79a7}}text{{font-size:12px;pointer-events:none}}.tip{{position:fixed;background:#222;color:#fff;padding:5px 8px;border-radius:3px;display:none}}</style>
+</head><body><div id="meta">{html.escape(self.metadata["metric"])} co-occurrence network · drag nodes · hover for frequency</div><svg id="network"></svg><div class="tip" id="tip"></div>
+<script>
+const data={data}; const svg=document.querySelector('#network'), tip=document.querySelector('#tip');
+const W=()=>svg.clientWidth, H=()=>svg.clientHeight;
+const nodes=data.nodes.map((n,i)=>({{...n,x:W()/2+Math.cos(i*6.283/Math.max(data.nodes.length,1))*Math.min(W(),H())*.3,y:H()/2+Math.sin(i*6.283/Math.max(data.nodes.length,1))*Math.min(W(),H())*.3}}));
+const byId=new Map(nodes.map(n=>[n.id,n])); const links=data.links.map(l=>({{...l,a:byId.get(l.source),b:byId.get(l.target)}}));
+const linkLayer=document.createElementNS('http://www.w3.org/2000/svg','g'), nodeLayer=document.createElementNS('http://www.w3.org/2000/svg','g'); svg.append(linkLayer,nodeLayer);
+for(const l of links){{const e=document.createElementNS('http://www.w3.org/2000/svg','line');e.style.strokeWidth=String(1+Math.min(5,l.score*5));linkLayer.append(e);l.el=e;}}
+for(const n of nodes){{const c=document.createElementNS('http://www.w3.org/2000/svg','circle');c.setAttribute('r',String(6+Math.sqrt(n.frequency||1)));c.addEventListener('pointerdown',ev=>drag(ev,n));c.addEventListener('pointerenter',()=>{{tip.textContent=n.name+' · frequency '+n.frequency;tip.style.display='block';}});c.addEventListener('pointermove',ev=>{{tip.style.left=(ev.clientX+10)+'px';tip.style.top=(ev.clientY+10)+'px';}});c.addEventListener('pointerleave',()=>tip.style.display='none');nodeLayer.append(c);n.el=c;const t=document.createElementNS('http://www.w3.org/2000/svg','text');t.textContent=n.name;nodeLayer.append(t);n.label=t;}}
+function draw(){{for(const l of links){{l.el.setAttribute('x1',l.a.x);l.el.setAttribute('y1',l.a.y);l.el.setAttribute('x2',l.b.x);l.el.setAttribute('y2',l.b.y);}}for(const n of nodes){{n.el.setAttribute('cx',n.x);n.el.setAttribute('cy',n.y);n.label.setAttribute('x',n.x+9);n.label.setAttribute('y',n.y+4);}}}}function drag(ev,n){{ev.preventDefault();const move=e=>{{n.x=e.clientX;n.y=e.clientY-52;draw();}};const up=()=>{{window.removeEventListener('pointermove',move);window.removeEventListener('pointerup',up);}};window.addEventListener('pointermove',move);window.addEventListener('pointerup',up);}}window.addEventListener('resize',draw);draw();
+</script></body></html>'''
+        Path(output_path).write_text(html_document, encoding="utf-8")
 
     def export_graphml(self):
         output_path = filedialog.asksaveasfilename(title="Save GraphML", defaultextension=".graphml")
@@ -6110,23 +6671,27 @@ class CooccurrenceWindow(tk.Toplevel):
             return
         with open(output_path, "w", encoding="utf-8") as out:
             edges = self.visible_edges()
-            visible_nodes = {term for edge in edges for term in (edge.left, edge.right)}
-            node_ids = {node: f"n{index}" for index, node in enumerate(sorted(visible_nodes))}
+            visible_nodes = self._export_nodes(edges)
+            node_ids = {node: f"n{index}" for index, node in enumerate(visible_nodes)}
             out.write('<?xml version="1.0" encoding="UTF-8"?>\n')
             out.write('<graphml xmlns="http://graphml.graphdrawing.org/xmlns">\n')
             out.write('  <key id="label" for="node" attr.name="label" attr.type="string"/>\n')
             out.write('  <key id="weight" for="node" attr.name="weight" attr.type="int"/>\n')
+            out.write('  <key id="unit_frequency" for="node" attr.name="unit_frequency" attr.type="int"/>\n')
             out.write('  <key id="score" for="edge" attr.name="score" attr.type="double"/>\n')
             out.write('  <key id="count" for="edge" attr.name="count" attr.type="int"/>\n')
             out.write('  <key id="metric" for="edge" attr.name="metric" attr.type="string"/>\n')
             out.write('  <graph edgedefault="undirected">\n')
             for node, node_id in node_ids.items():
                 weight = self.node_weights[node]
+                unit_frequency = self.metadata.get("unit_frequencies", {}).get(node, 0)
                 out.write(
                     f'    <node id="{node_id}"><data key="label">{html.escape(node)}</data>'
-                    f'<data key="weight">{weight}</data></node>\n'
+                    f'<data key="weight">{weight}</data><data key="unit_frequency">{unit_frequency}</data></node>\n'
                 )
             for index, edge in enumerate(edges):
+                if edge.left not in node_ids or edge.right not in node_ids:
+                    continue
                 out.write(
                     f'    <edge id="e{index}" source="{node_ids[edge.left]}" '
                     f'target="{node_ids[edge.right]}">'
@@ -6136,6 +6701,32 @@ class CooccurrenceWindow(tk.Toplevel):
                     "</edge>\n"
                 )
             out.write("  </graph>\n</graphml>\n")
+
+
+class NodeExamplesWindow(tk.Toplevel):
+    def __init__(self, parent, term, examples):
+        super().__init__(parent)
+        self.title(f"Node examples - {term}")
+        self.geometry("1000x520")
+        toolbar = ttk.Frame(self, padding=8)
+        toolbar.pack(fill=tk.X)
+        ttk.Label(toolbar, text=f"Examples for {term}").pack(side=tk.LEFT)
+        columns = ("title", "author", "page", "snippet")
+        tree = ttk.Treeview(self, columns=columns, show="headings")
+        for column, label in zip(columns, ("Title", "Author", "Page", "Snippet")):
+            tree.heading(column, text=label)
+        tree.column("title", width=220, anchor=tk.W)
+        tree.column("author", width=160, anchor=tk.W)
+        tree.column("page", width=60, anchor=tk.E)
+        tree.column("snippet", width=540, anchor=tk.W)
+        scroll = ttk.Scrollbar(self, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 8))
+        scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 8), pady=(0, 8))
+        if not examples:
+            tree.insert("", tk.END, values=("", "", "", "No raw-text examples found for this term."))
+        for row in examples:
+            tree.insert("", tk.END, values=(row["title"], row["author"], row["page"], row["snippet"]))
 
 
 class EdgeExamplesWindow(tk.Toplevel):

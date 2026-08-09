@@ -8,7 +8,7 @@ from .association import AssociationResult, WordAssociationQuery, word_associati
 from .filters import All, Any, FilterExpression, Not, Predicate, filter_from_json, filter_to_json
 from .metadata import MetadataResolver
 from .models import Document, HeadingPath, Source, SourceLocation, TextUnit, Token, Unit
-from .tokenization import DEFAULT_TOKENIZERS, Tokenizer, TokenizerRegistry
+from .tokenization import DEFAULT_TOKENIZERS, MeCabTokenizer, Tokenizer, TokenizerRegistry
 from .scope import AnalysisScope, select_units
 from .services.indexing import IndexFingerprint, fingerprint_source, needs_reindex
 from .services.state import ProjectState
@@ -22,7 +22,7 @@ __all__ = [
     "All", "Any", "AnalysisScope", "AssociationResult", "Document",
     "FilterExpression", "HeadingPath", "MetadataResolver", "Not",
     "Predicate", "Source", "SourceLocation", "TextUnit", "Token", "Unit", "Tokenizer", "TokenizerRegistry",
-    "DEFAULT_TOKENIZERS", "WordAssociationQuery",
+    "DEFAULT_TOKENIZERS", "MeCabTokenizer", "WordAssociationQuery",
     "filter_from_json", "filter_to_json",
     "select_units", "word_association", "IndexFingerprint", "fingerprint_source",
     "needs_reindex", "ProjectState", "TaskCancelled", "TaskHandle", "TaskRunner",

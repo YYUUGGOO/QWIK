@@ -49,20 +49,8 @@ except ImportError:
     SplitMode = None
     dictionary = None
 
-try:
-    import esupar
-except ImportError:
-    esupar = None
-
-try:
-    from qwik.tokenization import MeCabTokenizer
-except ImportError:
-    MeCabTokenizer = None
-
-MECAB_TAGGER = None
-MECAB_TOKENIZER = None
+FUGASHI_TAGGER = None
 SUDACHI_TOKENIZER = None
-ESUPAR_PIPELINE = None
 TOKENIZER_ENGINE = "fugashi"
 TOKENIZATION_SCHEMA_VERSION = "khcoder-compatible-v2"
 MIN_TOKEN_LEN = 2
@@ -269,36 +257,22 @@ def is_ascii(text):
     return all(ord(char) < 128 for char in text)
 
 
-def get_mecab_tagger():
-    global MECAB_TAGGER
-    if MECAB_TAGGER is False:
+def get_fugashi_tagger():
+    global FUGASHI_TAGGER
+    if FUGASHI_TAGGER is False:
         return None
     if Tagger is None and GenericTagger is None:
         return None
-    if MECAB_TAGGER is None:
+    if FUGASHI_TAGGER is None:
         try:
             if ipadic is not None and GenericTagger is not None:
-                MECAB_TAGGER = GenericTagger(ipadic.MECAB_ARGS)
+                FUGASHI_TAGGER = GenericTagger(ipadic.MECAB_ARGS)
             else:
-                MECAB_TAGGER = Tagger()
+                FUGASHI_TAGGER = Tagger()
         except Exception:
-            MECAB_TAGGER = False
+            FUGASHI_TAGGER = False
             return None
-    return MECAB_TAGGER
-
-
-def get_mecab_tokenizer():
-    """Return the explicit MeCab/IPADIC adapter used by the GUI option."""
-    global MECAB_TOKENIZER
-    if MECAB_TOKENIZER is False or MeCabTokenizer is None:
-        return None
-    if MECAB_TOKENIZER is None:
-        try:
-            MECAB_TOKENIZER = MeCabTokenizer()
-        except RuntimeError:
-            MECAB_TOKENIZER = False
-            return None
-    return MECAB_TOKENIZER
+    return FUGASHI_TAGGER
 
 
 def get_sudachi_tokenizer():
@@ -316,24 +290,14 @@ def get_sudachi_tokenizer():
     return SUDACHI_TOKENIZER
 
 
-def get_esupar_pipeline():
-    global ESUPAR_PIPELINE
-    if ESUPAR_PIPELINE is False:
-        return None
-    if esupar is None:
-        return None
-    if ESUPAR_PIPELINE is None:
-        try:
-            ESUPAR_PIPELINE = esupar.load("ja")
-        except Exception:
-            ESUPAR_PIPELINE = False
-            return None
-    return ESUPAR_PIPELINE
-
-
 def set_tokenizer_engine(engine):
     global TOKENIZER_ENGINE
-    TOKENIZER_ENGINE = engine
+    TOKENIZER_ENGINE = "fugashi"
+
+
+def normalize_tokenizer_engine(_engine):
+    """Keep legacy project files readable after removing alternate engines."""
+    return "fugashi"
 
 
 def tokenizer_signature(engine=None):
@@ -342,24 +306,14 @@ def tokenizer_signature(engine=None):
 
 
 def morphological_engine_name():
-    if TOKENIZER_ENGINE == "esupar":
-        if get_esupar_pipeline() is not None:
-            return "esupar"
-        return None
-    if TOKENIZER_ENGINE == "mecab":
-        if get_mecab_tokenizer() is not None:
-            return "MeCab/IPADIC"
-        return None
-    if get_mecab_tagger() is not None:
-        return "MeCab/fugashi"
-    return None
+    return "fugashi" if get_fugashi_tagger() is not None else None
 
 
 def token_surface(token):
     feature = getattr(token, "feature", None)
     lemma = getattr(feature, "lemma", None) if feature is not None else None
-    # GenericTagger(ipadic.MECAB_ARGS) exposes the original IPADIC CSV
-    # feature tuple rather than fugashi's named feature object.  Its base form
+    # GenericTagger exposes the original IPADIC feature tuple rather than
+    # fugashi's named feature object. Its base form
     # is field 6 (after POS1..4, conjugation type and conjugation form).
     if (not lemma or lemma == "*") and isinstance(feature, (tuple, list)) and len(feature) > 6:
         lemma = feature[6]
@@ -515,72 +469,10 @@ def tokenize_text(text):
 
 def tokenize_text_records(text):
     text = normalize_text(text)
-    if TOKENIZER_ENGINE == "mecab":
-        tokenizer = get_mecab_tokenizer()
-        if tokenizer is None:
-            raise RuntimeError(
-                "MeCab/IPADIC is unavailable. Install mecab-python3 and ipadic with: uv sync"
-            )
-        records = []
-        for token in tokenizer.tokenize(text):
-            pos_parts = [part for part in token.pos_raw.split(",") if part]
-            record = {
-                "surface": token.surface,
-                "lemma": token.lemma,
-                "normalized": token.normalized,
-                "pos_raw": token.pos_raw,
-                "pos_kh": token.pos,
-                "pos1": pos_parts[0] if pos_parts else "",
-                "pos2": pos_parts[1] if len(pos_parts) > 1 else "",
-                "pos3": pos_parts[2] if len(pos_parts) > 2 else "",
-                "pos4": pos_parts[3] if len(pos_parts) > 3 else "",
-                "script": "hiragana" if is_hiragana_only(token.lemma) else "other",
-                "conj_type": token.conjugation_type,
-                "conj_form": token.conjugation_form,
-            }
-            record["default_content"] = is_default_content_record(record)
-            records.append(record)
-        return records
-    if TOKENIZER_ENGINE == "esupar":
-        pipeline = get_esupar_pipeline()
-        if pipeline is None:
-            raise RuntimeError("esupar tokenizer unavailable. Install esupar and its model dependencies first.")
-        records = []
-        for line in str(pipeline(text)).splitlines():
-            if not line or line.startswith("#"):
-                continue
-            columns = line.split("\t")
-            if len(columns) < 4 or "-" in columns[0] or "." in columns[0]:
-                continue
-            surface = normalize_text(columns[1])
-            lemma = normalize_text(columns[2]) if len(columns) > 2 and columns[2] != "_" else surface
-            if not keep_token(lemma):
-                continue
-            normalized = lemma.casefold() if is_ascii(lemma) else lemma
-            pos_raw = columns[3]
-            pos_parts = [part for part in pos_raw.split(",") if part and part != "_"]
-            record = {
-                "surface": surface,
-                "lemma": lemma,
-                "normalized": normalized,
-                "pos_raw": pos_raw,
-                "pos_kh": normalize_pos(pos_parts[0] if pos_parts else "", pos_parts[1] if len(pos_parts) > 1 else ""),
-                "pos1": pos_parts[0] if pos_parts else "",
-                "pos2": pos_parts[1] if len(pos_parts) > 1 else "",
-                "pos3": pos_parts[2] if len(pos_parts) > 2 else "",
-                "pos4": pos_parts[3] if len(pos_parts) > 3 else "",
-                "script": "hiragana" if is_hiragana_only(lemma) else "other",
-                "conj_type": "",
-                "conj_form": "",
-            }
-            record["default_content"] = is_default_content_record(record)
-            records.append(record)
-        return records
-
-    tagger = get_mecab_tagger()
+    tagger = get_fugashi_tagger()
     if tagger is None:
         raise RuntimeError(
-            "No selected tokenizer available. Install/configure fugashi+ipadic or esupar; regex fallback is disabled."
+            "Fugashi/IPADIC is unavailable. Install it with: uv sync"
         )
 
     records = []
@@ -822,8 +714,7 @@ def require_tokenizer(parent=None):
     if engine is None:
         message = (
             "No morphological tokenizer available.\n\n"
-            "Install/configure MeCab/IPADIC, fugashi+ipadic, or esupar. "
-            "Regex fallback is disabled."
+            "Install/configure fugashi+ipadic. Regex fallback is disabled."
         )
         if parent is not None:
             messagebox.showerror("Tokenizer unavailable", message, parent=parent)
@@ -2535,13 +2426,11 @@ def save_project_db(path, data):
         conn.execute("DELETE FROM text_units")
         conn.execute("DELETE FROM documents")
 
+        tokenizer_engine = normalize_tokenizer_engine(data.get("tokenizer_engine", "fugashi"))
         settings = {
             "version": "1",
-            "tokenizer_engine": data.get("tokenizer_engine", "fugashi"),
-            "tokenizer_signature": data.get(
-                "tokenizer_signature",
-                tokenizer_signature(data.get("tokenizer_engine", "fugashi")),
-            ),
+            "tokenizer_engine": tokenizer_engine,
+            "tokenizer_signature": tokenizer_signature(tokenizer_engine),
             "search_term": data.get("search_term", ""),
             "context_chars": str(data.get("context_chars", 60)),
             "kwic_mode": data.get("kwic_mode", "Literal"),
@@ -2842,9 +2731,13 @@ def load_project_db(path):
             reference_start,
         ) in text_unit_rows
     ]
-    stored_engine = settings.get("tokenizer_engine", "fugashi")
+    raw_stored_engine = settings.get("tokenizer_engine", "fugashi")
+    stored_engine = normalize_tokenizer_engine(raw_stored_engine)
     stored_signature = settings.get("tokenizer_signature", "")
-    tokens_are_current = stored_signature == tokenizer_signature(stored_engine)
+    tokens_are_current = (
+        raw_stored_engine == "fugashi"
+        and stored_signature == tokenizer_signature("fugashi")
+    )
     for page in pages:
         records = token_rows.get(page.unit_id)
         if records and tokens_are_current:
@@ -3001,20 +2894,7 @@ class KWICApp(tk.Tk):
             variable=self.tokenizer_engine_var,
             command=self.set_tokenizer_from_ui,
         ).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Radiobutton(
-            top,
-            text="MeCab",
-            value="mecab",
-            variable=self.tokenizer_engine_var,
-            command=self.set_tokenizer_from_ui,
-        ).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Radiobutton(
-            top,
-            text="esupar",
-            value="esupar",
-            variable=self.tokenizer_engine_var,
-            command=self.set_tokenizer_from_ui,
-        ).pack(side=tk.LEFT, padx=(6, 12))
+        ttk.Label(top, text="(fugashi/IPADIC)").pack(side=tk.LEFT, padx=(6, 12))
 
         prep_actions = ttk.Frame(prep_tab, padding=(10, 0, 10, 8))
         prep_actions.pack(fill=tk.X)
@@ -3329,7 +3209,7 @@ class KWICApp(tk.Tk):
         self.kwic_match_mode_var.set(data.get("kwic_match_mode", "literal"))
         self.kwic_sort_var.set(data.get("kwic_sort", "document order"))
         self.kwic_pos_filter = [pos for pos in data.get("kwic_pos_filter", POS_CATEGORIES) if pos in POS_CATEGORIES] or list(POS_CATEGORIES)
-        self.tokenizer_engine_var.set(data.get("tokenizer_engine", "fugashi"))
+        self.tokenizer_engine_var.set(normalize_tokenizer_engine(data.get("tokenizer_engine", "fugashi")))
         set_tokenizer_engine(self.tokenizer_engine_var.get())
         self.exclude_references_var.set(bool(data.get("exclude_references", False)))
         self.analysis_level_var.set(data.get("analysis_level", "Corpus"))

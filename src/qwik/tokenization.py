@@ -106,49 +106,49 @@ class TokenizerCallable(Protocol):
 DEFAULT_TOKENIZERS = TokenizerRegistry()
 
 
-class MeCabTokenizer:
-    """MeCab/IPADIC adapter producing QWIK's canonical token objects.
+class FugashiTokenizer:
+    """Fugashi/IPADIC adapter producing QWIK's canonical token objects."""
 
-    ``mecab-python3`` does not know where IPADIC is installed on every
-    platform.  Passing ``ipadic.MECAB_ARGS`` explicitly makes the tokenizer
-    self-contained and avoids relying on a machine-wide ``/etc/mecabrc``.
-    The imports stay lazy so the pure QWIK models remain importable when the
-    optional Japanese tokenizer dependencies are absent.
-    """
-
-    name = "mecab"
+    name = "fugashi"
 
     def __init__(self) -> None:
         try:
-            import MeCab
+            from fugashi import GenericTagger
             import ipadic
         except ImportError as exc:
             raise RuntimeError(
-                "MeCabTokenizer requires mecab-python3 and ipadic. "
+                "FugashiTokenizer requires fugashi and ipadic. "
                 "Install them with: uv sync"
             ) from exc
 
         try:
-            self._tagger = MeCab.Tagger(ipadic.MECAB_ARGS)
-            # Force initialization here so configuration errors are reported
-            # at construction time rather than halfway through indexing.
-            self._tagger.parse("")
+            self._tagger = GenericTagger(ipadic.MECAB_ARGS)
         except Exception as exc:
             raise RuntimeError(
-                "Could not initialize MeCab with the bundled IPADIC dictionary. "
-                "Check that mecab-python3 and ipadic are installed."
+                "Could not initialize fugashi with the bundled IPADIC dictionary. "
+                "Check that fugashi and ipadic are installed."
             ) from exc
 
     def tokenize(self, text: str) -> tuple[Token, ...]:
-        """Return MeCab tokens, retaining POS and inflection metadata."""
+        """Return fugashi tokens, retaining POS and inflection metadata."""
         if not text:
             return ()
 
         tokens: list[Token] = []
-        node = self._tagger.parseToNode(str(text))
-        while node is not None:
-            surface = normalize_text(node.surface or "")
-            feature = (node.feature or "").split(",")
+        for token in self._tagger(str(text)):
+            surface = normalize_text(getattr(token, "surface", ""))
+            feature = getattr(token, "feature", ())
+            if not isinstance(feature, (tuple, list)):
+                feature = (
+                    getattr(feature, "pos1", ""),
+                    getattr(feature, "pos2", ""),
+                    getattr(feature, "pos3", ""),
+                    getattr(feature, "pos4", ""),
+                    getattr(feature, "cType", ""),
+                    getattr(feature, "cForm", ""),
+                    getattr(feature, "lemma", ""),
+                )
+            feature = [str(value) if value and value != "*" else "" for value in feature]
             if surface:
                 pos_parts = [part for part in feature[:4] if part and part != "*"]
                 pos1 = pos_parts[0] if pos_parts else ""
@@ -167,8 +167,7 @@ class MeCabTokenizer:
                         conjugation_form=(feature[5] if len(feature) > 5 and feature[5] != "*" else ""),
                     )
                 )
-            node = node.next
         return tuple(tokens)
 
 
-DEFAULT_TOKENIZERS.register("mecab", MeCabTokenizer)
+DEFAULT_TOKENIZERS.register("fugashi", FugashiTokenizer)

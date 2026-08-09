@@ -13,7 +13,7 @@ The default GUI provides:
 - PDF and TXT source loading, folder loading, indexing, and PDF page previews.
 - KWIC search with Literal, Regex, Normalized, and Lemma modes.
 - Character, token, or sentence context, with page as the default analysis unit.
-- A default fugashi tokenizer, an explicit MeCab/IPADIC tokenizer, and an optional esupar path.
+- A fugashi/IPADIC tokenizer for Japanese morphological analysis.
 - Metadata editing, BibTeX loading/matching, codebooks, variants, join words, and exclude-word lists.
 - Term-frequency, collocate, subcorpus-keyword, co-occurrence, and analysis-dashboard views.
 - CSV and GraphML exports, plus local project save/reopen.

@@ -4,7 +4,7 @@ import pytest
 
 from qwik.models import HeadingPath, Source, TextUnit, Token
 from qwik.tokenization import (
-    MeCabTokenizer,
+    FugashiTokenizer,
     TokenizerRegistry,
     keep_token,
     normalize_pos,
@@ -50,8 +50,8 @@ def test_token_normalization_helpers_and_legacy_boundary():
     assert token_records([token])[0]["pos_kh"] == "Noun"
 
 
-def test_mecab_tokenizer_uses_ipadic_and_preserves_morphology():
-    tokenizer = MeCabTokenizer()
+def test_fugashi_tokenizer_uses_ipadic_and_preserves_morphology():
+    tokenizer = FugashiTokenizer()
     tokens = tokenizer.tokenize("沖縄の言語を研究した。")
 
     assert [token.surface for token in tokens[:3]] == ["沖縄", "の", "言語"]

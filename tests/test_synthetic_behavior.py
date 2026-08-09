@@ -64,7 +64,7 @@ def test_ipadic_base_forms_and_default_content_eligibility(monkeypatch, tmp_path
         FakeToken("を", ("助詞", "格助詞", "一般", "*", "*", "*", "を", "ヲ", "ヲ")),
         FakeToken("する", ("動詞", "自立", "*", "*", "サ変・スル", "基本形", "する", "スル", "スル")),
     ]
-    monkeypatch.setattr(gui, "get_mecab_tagger", lambda: lambda _text: tokens)
+    monkeypatch.setattr(gui, "get_fugashi_tagger", lambda: lambda _text: tokens)
     monkeypatch.setattr(gui, "TOKENIZER_ENGINE", "fugashi")
 
     records = gui.tokenize_text_records("ignored")

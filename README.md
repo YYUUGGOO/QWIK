@@ -37,7 +37,7 @@ Linux is not a supported desktop target in this release. The automated checks ru
 ## Install
 
 QWIK uses [uv](https://docs.astral.sh/uv/) for environments, dependencies, and
-the locked development workflow. From the repository directory:
+the locked development workflow. Download the source or clone the repo. Then from the repo directory:
 
 ```bash
 # Use a Python build with Tcl/Tk support for the desktop GUI.

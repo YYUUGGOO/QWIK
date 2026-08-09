@@ -21,7 +21,7 @@ The default GUI provides:
 Semantic embeddings and semantic search are experimental. They are not installed by default; install the optional `semantic` extra only to evaluate them:
 
 ```bash
-python -m pip install -e ".[semantic]"
+uv sync --extra semantic
 ```
 
 Ollama translation is also experimental. It requires a local Ollama installation, the `qwen2.5:14b` model (or the model configured by the application), and a locally reachable Ollama server at `http://127.0.0.1:11434`. Selected text is sent only to that local endpoint. QWIK does not provide or install Ollama models.
@@ -36,40 +36,44 @@ Linux is not a supported desktop target in this release. The automated checks ru
 
 ## Install
 
-From the repository directory, create and activate a virtual environment:
+QWIK uses [uv](https://docs.astral.sh/uv/) for environments, dependencies, and
+the locked development workflow. From the repository directory:
 
 ```bash
-python -m venv .venv
+# Use a Python build with Tcl/Tk support for the desktop GUI.
+uv venv --python /Library/Frameworks/Python.framework/Versions/3.12/bin/python3
+uv sync
 ```
 
-macOS:
+On other systems, replace the interpreter path with a Tk-enabled Python 3.12
+executable. Minimal Python builds without Tcl/Tk can run core tests but cannot
+launch the desktop window.
+
+Install the development tools when running the test suite:
 
 ```bash
-source .venv/bin/activate
-python -m pip install -e .
+uv sync --extra dev
+uv run pytest -q
 ```
 
-Windows PowerShell:
+Run the application through the managed environment:
 
 ```powershell
-.venv\Scripts\Activate.ps1
-python -m pip install -e .
+uv run qwik
 ```
-
-If PowerShell blocks activation, use the Python executable in `.venv` directly or adjust the execution policy for your user account according to your organization’s policy.
 
 ## Run
 
-After installation, launch QWIK through the package command:
+After syncing QWIK through uv, launch it with:
 
 ```bash
-qwik
+uv run qwik
 ```
 
 On Windows PowerShell, the same command is:
 
 ```powershell
-qwik
+uv run qwik
 ```
 
 Use **New Project** or **Open Project**, add PDF/TXT sources, select **Index Sources**, and then use the Analysis tab. The command starts the Tkinter GUI; it does not start a web server.

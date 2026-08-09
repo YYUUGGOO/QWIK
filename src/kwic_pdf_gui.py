@@ -396,6 +396,7 @@ def download_stanford_bundle(archive_path):
                 "300",
                 "--output",
                 str(archive_path),
+                STANFORD_TAGGER_URL,
             ],
             capture_output=True,
             text=True,

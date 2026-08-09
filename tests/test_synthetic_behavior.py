@@ -48,6 +48,13 @@ def test_nfkc_and_ascii_matching_are_distinct():
     assert gui.match_query("沖縄語", "沖縄", "Forward match")
 
 
+def test_stanford_model_mapping_and_supported_languages():
+    assert gui.STANFORD_MODEL_FILES["en"] == "models/english-left3words-distsim.tagger"
+    assert gui.STANFORD_MODEL_FILES["ar"] == "models/arabic.tagger"
+    assert gui.STANFORD_MODEL_FILES["zh"] == "models/chinese-distsim.tagger"
+    assert gui.stanford_model_status("ja") == "Unsupported"
+
+
 def test_ipadic_base_forms_and_default_content_eligibility(monkeypatch, tmp_path):
     class FakeToken:
         def __init__(self, surface, feature):

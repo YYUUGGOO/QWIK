@@ -5,18 +5,23 @@ import csv
 import base64
 import html
 import json
+import logging
 import math
 import os
 import queue
 import re
 import sqlite3
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import tkinter as tk
 import unicodedata
 import urllib.error
 import urllib.request
+import zipfile
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
@@ -26,6 +31,21 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import fitz  # PyMuPDF
+
+LOGGER = logging.getLogger("qwik")
+
+
+def configure_logging(verbose=False):
+    level_name = os.environ.get("QWIK_LOG_LEVEL", "DEBUG" if verbose else "INFO").upper()
+    level = getattr(logging, level_name, logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s",
+    )
+    LOGGER.setLevel(level)
+
+
+configure_logging()
 
 try:
     import networkx as nx
@@ -49,10 +69,36 @@ except ImportError:
     SplitMode = None
     dictionary = None
 
+try:
+    from qwik.tokenization import (
+        STANFORD_MODEL_FILES,
+        STANFORD_TAGGER_URL,
+        StanfordPOSTagger,
+        stanford_model_path,
+        stanford_tagger_home,
+    )
+except ImportError:
+    STANFORD_MODEL_FILES = {}
+    STANFORD_TAGGER_URL = ""
+    StanfordPOSTagger = None
+    stanford_model_path = None
+    stanford_tagger_home = None
+
 FUGASHI_TAGGER = None
 SUDACHI_TOKENIZER = None
+STANFORD_TAGGERS = {}
+STANFORD_TAGGER_LOCK = threading.Lock()
 TOKENIZER_ENGINE = "fugashi"
-TOKENIZATION_SCHEMA_VERSION = "khcoder-compatible-v2"
+TOKENIZER_LANGUAGE = "en"
+TOKENIZATION_SCHEMA_VERSION = "khcoder-compatible-v5"
+STANFORD_LANGUAGE_OPTIONS = (
+    ("English", "en", "english-left3words-distsim.tagger"),
+    ("Arabic", "ar", "arabic.tagger"),
+    ("Chinese", "zh", "chinese-distsim.tagger"),
+    ("French", "fr", "french-ud.tagger"),
+    ("German", "de", "german-ud.tagger"),
+    ("Spanish", "es", "spanish-ud.tagger"),
+)
 MIN_TOKEN_LEN = 2
 STOPWORDS = {
     "する",
@@ -290,22 +336,77 @@ def get_sudachi_tokenizer():
     return SUDACHI_TOKENIZER
 
 
-def set_tokenizer_engine(engine):
-    global TOKENIZER_ENGINE
-    TOKENIZER_ENGINE = "fugashi"
+def get_stanford_tagger(language=None):
+    language = str(language or TOKENIZER_LANGUAGE).strip().casefold() or "en"
+    if language in STANFORD_TAGGERS and STANFORD_TAGGERS[language] is False:
+        LOGGER.debug("Stanford POS tagger previously failed language=%s", language)
+        return None
+    if language not in STANFORD_TAGGERS:
+        with STANFORD_TAGGER_LOCK:
+            if language not in STANFORD_TAGGERS:
+                LOGGER.info("Initializing Stanford POS tagger language=%s", language)
+                if StanfordPOSTagger is None:
+                    STANFORD_TAGGERS[language] = False
+                else:
+                    try:
+                        STANFORD_TAGGERS[language] = StanfordPOSTagger(language)
+                    except RuntimeError:
+                        LOGGER.exception("Could not initialize Stanford POS tagger language=%s", language)
+                        STANFORD_TAGGERS[language] = False
+    tokenizer = STANFORD_TAGGERS.get(language)
+    return tokenizer if tokenizer is not False else None
 
 
-def normalize_tokenizer_engine(_engine):
-    """Keep legacy project files readable after removing alternate engines."""
-    return "fugashi"
+def stanford_model_status(language):
+    """Return the local Stanford tagger installation status."""
+    if stanford_tagger_home is None or not STANFORD_MODEL_FILES.get(str(language).strip().casefold()):
+        return "Unsupported"
+    if not shutil.which("java"):
+        return "Java unavailable"
+    home = stanford_tagger_home()
+    model = stanford_model_path(language, home)
+    return "Installed" if (home / "stanford-postagger.jar").is_file() and model.is_file() else "Missing"
 
 
-def tokenizer_signature(engine=None):
+def stanford_install_help():
+    return (
+        "Install Java 8+ and download the Stanford POS Tagger bundle from "
+        "the Stanford POS Models window."
+    )
+
+
+def set_tokenizer_engine(engine, language=None):
+    global TOKENIZER_ENGINE, TOKENIZER_LANGUAGE
+    TOKENIZER_ENGINE = normalize_tokenizer_engine(engine)
+    if language is not None:
+        TOKENIZER_LANGUAGE = normalize_tokenizer_language(language)
+
+
+def normalize_tokenizer_engine(engine):
+    """Normalize persisted tokenizer names while keeping old projects readable."""
+    value = str(engine or "fugashi").strip().casefold()
+    if value in {"stanford-pos", "stanfordpostagger"}:
+        return "stanford"
+    return value if value in {"fugashi", "stanford"} else "fugashi"
+
+
+def normalize_tokenizer_language(language):
+    value = str(language or "en").strip().casefold() or "en"
+    return {"zh-hans": "zh", "zh-hant": "zh"}.get(value, value)
+
+
+def tokenizer_signature(engine=None, language=None):
     """Return the tokenization contract used by persisted token records."""
-    return f"{engine or TOKENIZER_ENGINE}:{TOKENIZATION_SCHEMA_VERSION}"
+    selected_engine = normalize_tokenizer_engine(engine or TOKENIZER_ENGINE)
+    selected_language = normalize_tokenizer_language(
+        language or ("ja" if selected_engine == "fugashi" else TOKENIZER_LANGUAGE)
+    )
+    return f"{selected_engine}:{selected_language}:{TOKENIZATION_SCHEMA_VERSION}"
 
 
 def morphological_engine_name():
+    if TOKENIZER_ENGINE == "stanford":
+        return f"stanford:{TOKENIZER_LANGUAGE}" if get_stanford_tagger() is not None else None
     return "fugashi" if get_fugashi_tagger() is not None else None
 
 
@@ -356,6 +457,33 @@ def sudachi_pos(token):
 def normalize_pos(pos1, pos2=""):
     pos1 = str(pos1)
     pos2 = str(pos2)
+    stanford_tags = {
+        "NN": "Noun", "NNS": "Noun", "NNP": "Proper noun", "NNPS": "Proper noun",
+        "NR": "Noun", "NT": "Noun", "FW": "Noun",
+        "VB": "Verb", "VBD": "Verb", "VBG": "Verb", "VBN": "Verb", "VBP": "Verb", "VBZ": "Verb",
+        "JJ": "Adjective", "JJR": "Adjective", "JJS": "Adjective",
+        "RB": "Adverb", "RBR": "Adverb", "RBS": "Adverb", "WRB": "Adverb",
+        "CC": "Conjunction", "UH": "Interjection", "IN": "Particle", "TO": "Particle",
+        "RP": "Particle", "MD": "Auxiliary",
+    }
+    if pos1 in stanford_tags:
+        return stanford_tags[pos1]
+    if pos1 == "ADJ":
+        return "Adjective"
+    if pos1 == "ADV":
+        return "Adverb"
+    if pos1.startswith(("NN", "DTNN", "NR", "NT")):
+        return "Noun"
+    if pos1.startswith(("VB", "PV", "IV", "CV")) or pos1.endswith(("_SUBJ", "_OBJ")):
+        return "Verb"
+    if pos1.startswith("JJ"):
+        return "Adjective"
+    if pos1.startswith(("RB", "AD")):
+        return "Adverb"
+    if pos1 in {"VV", "VC"}:
+        return "Verb"
+    if pos1 == "VA":
+        return "Adjective"
     if pos1 in {"PROPN"}:
         return "Proper noun"
     if pos1 in {"名詞", "NOUN"}:
@@ -469,6 +597,38 @@ def tokenize_text(text):
 
 def tokenize_text_records(text):
     text = normalize_text(text)
+    if TOKENIZER_ENGINE == "stanford":
+        tokenizer = get_stanford_tagger()
+        if tokenizer is None:
+            raise RuntimeError(
+                f"Stanford POS Tagger is unavailable for language '{TOKENIZER_LANGUAGE}'. "
+                f"{stanford_install_help()}"
+            )
+        records = []
+        for token in tokenizer.tokenize(text):
+            surface = normalize_text(token.surface)
+            lemma = normalize_text(token.lemma or surface)
+            pos_parts = [part for part in str(token.pos_raw or "").split(",") if part]
+            pos1 = pos_parts[0] if pos_parts else ""
+            pos2 = pos_parts[1] if len(pos_parts) > 1 else ""
+            record = {
+                "surface": surface or lemma,
+                "lemma": lemma,
+                "normalized": token.normalized,
+                "pos_raw": token.pos_raw,
+                "pos_kh": token.pos,
+                "pos1": token.pos,
+                "pos2": "",
+                "pos3": "",
+                "pos4": "",
+                "script": "hiragana" if is_hiragana_only(lemma) else "other",
+                "conj_type": token.conjugation_type,
+                "conj_form": token.conjugation_form,
+            }
+            record["default_content"] = is_default_content_record(record)
+            records.append(record)
+        return records
+
     tagger = get_fugashi_tagger()
     if tagger is None:
         raise RuntimeError(
@@ -712,10 +872,16 @@ def page_tokens(page, join_rules=None, excluded_words=None, pos_filter=None):
 def require_tokenizer(parent=None):
     engine = morphological_engine_name()
     if engine is None:
-        message = (
-            "No morphological tokenizer available.\n\n"
-            "Install/configure fugashi+ipadic. Regex fallback is disabled."
-        )
+        if TOKENIZER_ENGINE == "stanford":
+            message = (
+                f"Stanford POS Tagger is unavailable for language '{TOKENIZER_LANGUAGE}'.\n\n"
+                f"{stanford_install_help()}"
+            )
+        else:
+            message = (
+                "No morphological tokenizer available.\n\n"
+                "Install/configure fugashi+ipadic. Regex fallback is disabled."
+            )
         if parent is not None:
             messagebox.showerror("Tokenizer unavailable", message, parent=parent)
         raise RuntimeError(message)
@@ -1665,6 +1831,15 @@ def cooccurrence_network(
     max_unit_frequency=None,
     ignore_top_terms=0,
 ):
+    started = time.perf_counter()
+    LOGGER.debug(
+        "Computing co-occurrence network pages=%d unit=%s metric=%s top_terms=%s top_edges=%s",
+        len(pages),
+        unit,
+        metric,
+        top_terms,
+        top_edges,
+    )
     min_term_frequency = max(int(min_term_frequency), int(min_term_count))
     token_sets = []
     token_counts = []
@@ -1690,6 +1865,7 @@ def cooccurrence_network(
 
     unit_count = len(token_sets)
     if unit_count == 0:
+        LOGGER.debug("Co-occurrence network has no usable units elapsed=%.3fs", time.perf_counter() - started)
         return [], {}, {}
 
     max_term_count = max_term_frequency
@@ -1768,6 +1944,14 @@ def cooccurrence_network(
         "max_unit_frequency": None if max_unit_frequency is None else int(max_unit_frequency),
         "ignore_top_terms": int(ignore_top_terms),
     }
+    LOGGER.debug(
+        "Computed co-occurrence network units=%d candidates=%d edges=%d nodes=%d elapsed=%.3fs",
+        unit_count,
+        len(candidate_terms),
+        len(edges),
+        len(visible_weights),
+        time.perf_counter() - started,
+    )
     return edges, visible_weights, metadata
 
 
@@ -2427,10 +2611,14 @@ def save_project_db(path, data):
         conn.execute("DELETE FROM documents")
 
         tokenizer_engine = normalize_tokenizer_engine(data.get("tokenizer_engine", "fugashi"))
+        tokenizer_language = normalize_tokenizer_language(str(
+            data.get("tokenizer_language", "ja" if tokenizer_engine == "fugashi" else TOKENIZER_LANGUAGE)
+        ).strip().casefold() or ("ja" if tokenizer_engine == "fugashi" else "en"))
         settings = {
             "version": "1",
             "tokenizer_engine": tokenizer_engine,
-            "tokenizer_signature": tokenizer_signature(tokenizer_engine),
+            "tokenizer_language": tokenizer_language,
+            "tokenizer_signature": tokenizer_signature(tokenizer_engine, tokenizer_language),
             "search_term": data.get("search_term", ""),
             "context_chars": str(data.get("context_chars", 60)),
             "kwic_mode": data.get("kwic_mode", "Literal"),
@@ -2733,10 +2921,12 @@ def load_project_db(path):
     ]
     raw_stored_engine = settings.get("tokenizer_engine", "fugashi")
     stored_engine = normalize_tokenizer_engine(raw_stored_engine)
+    stored_language = normalize_tokenizer_language(str(
+        settings.get("tokenizer_language", "ja" if stored_engine == "fugashi" else "en")
+    ).strip().casefold() or ("ja" if stored_engine == "fugashi" else "en"))
     stored_signature = settings.get("tokenizer_signature", "")
     tokens_are_current = (
-        raw_stored_engine == "fugashi"
-        and stored_signature == tokenizer_signature("fugashi")
+        stored_signature == tokenizer_signature(stored_engine, stored_language)
     )
     for page in pages:
         records = token_rows.get(page.unit_id)
@@ -2749,6 +2939,7 @@ def load_project_db(path):
     return {
         "pdf_paths": pdf_paths,
         "tokenizer_engine": stored_engine,
+        "tokenizer_language": stored_language,
         "tokenizer_signature": stored_signature,
         "search_term": settings.get("search_term", ""),
         "context_chars": int(settings.get("context_chars", 60)),
@@ -2848,11 +3039,13 @@ class KWICApp(tk.Tk):
         self.exclude_words = normalize_wordlist([])
         self.indexing = False
         self.searching = False
+        self.analysis_running = False
         self.results_page = 0
         self.results_page_size = 100
         self.results_has_more = False
         self.current_search = None
         self.tokenizer_engine_var = tk.StringVar(value="fugashi")
+        self.tokenizer_language_var = tk.StringVar(value="ja")
         self.kwic_mode_var = tk.StringVar(value="Literal")
         self.context_mode_var = tk.StringVar(value="Characters")
         self.analysis_unit_var = tk.StringVar(value="Page")
@@ -2895,6 +3088,23 @@ class KWICApp(tk.Tk):
             command=self.set_tokenizer_from_ui,
         ).pack(side=tk.LEFT, padx=(6, 0))
         ttk.Label(top, text="(fugashi/IPADIC)").pack(side=tk.LEFT, padx=(6, 12))
+        ttk.Radiobutton(
+            top,
+            text="Stanford POS",
+            value="stanford",
+            variable=self.tokenizer_engine_var,
+            command=self.set_tokenizer_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 0))
+        ttk.Label(top, text="language").pack(side=tk.LEFT, padx=(8, 0))
+        language_selector = ttk.Combobox(
+            top,
+            textvariable=self.tokenizer_language_var,
+            values=[language for _label, language, _model in STANFORD_LANGUAGE_OPTIONS],
+            state="readonly",
+            width=9,
+        )
+        language_selector.pack(side=tk.LEFT, padx=(6, 12))
+        language_selector.bind("<<ComboboxSelected>>", lambda _event: self.set_tokenizer_from_ui())
 
         prep_actions = ttk.Frame(prep_tab, padding=(10, 0, 10, 8))
         prep_actions.pack(fill=tk.X)
@@ -2907,6 +3117,7 @@ class KWICApp(tk.Tk):
         ttk.Button(prep_actions, text="Load Exclude Words", command=self.load_exclude_words).pack(side=tk.LEFT, padx=(6, 0))
         ttk.Button(prep_actions, text="Load Variants", command=self.load_variants).pack(side=tk.LEFT, padx=(6, 0))
         ttk.Button(prep_actions, text="Search Words", command=self.show_vocabulary_search).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(prep_actions, text="Stanford POS Models", command=self.open_stanford_model_manager).pack(side=tk.LEFT, padx=(6, 0))
         self.bib_status_var = tk.StringVar(value="No BibTeX loaded.")
         ttk.Label(prep_actions, textvariable=self.bib_status_var).pack(side=tk.LEFT, padx=(10, 0))
 
@@ -3126,7 +3337,8 @@ class KWICApp(tk.Tk):
         self.join_rules = []
         self.exclude_words = normalize_wordlist([])
         self.tokenizer_engine_var.set("fugashi")
-        set_tokenizer_engine("fugashi")
+        self.tokenizer_language_var.set("ja")
+        set_tokenizer_engine("fugashi", "ja")
         self.results_page = 0
         self.results_has_more = False
         self.current_search = None
@@ -3210,7 +3422,9 @@ class KWICApp(tk.Tk):
         self.kwic_sort_var.set(data.get("kwic_sort", "document order"))
         self.kwic_pos_filter = [pos for pos in data.get("kwic_pos_filter", POS_CATEGORIES) if pos in POS_CATEGORIES] or list(POS_CATEGORIES)
         self.tokenizer_engine_var.set(normalize_tokenizer_engine(data.get("tokenizer_engine", "fugashi")))
-        set_tokenizer_engine(self.tokenizer_engine_var.get())
+        stored_engine = self.tokenizer_engine_var.get()
+        self.tokenizer_language_var.set(data.get("tokenizer_language", "ja" if stored_engine == "fugashi" else "en"))
+        set_tokenizer_engine(self.tokenizer_engine_var.get(), self.tokenizer_language_var.get())
         self.exclude_references_var.set(bool(data.get("exclude_references", False)))
         self.analysis_level_var.set(data.get("analysis_level", "Corpus"))
         self.top_terms_var.set(int(data.get("top_terms", 50)))
@@ -3311,6 +3525,7 @@ class KWICApp(tk.Tk):
             "version": 1,
             "pdf_paths": [str(path.resolve()) for path in self.pdf_paths],
             "tokenizer_engine": self.tokenizer_engine_var.get(),
+            "tokenizer_language": self.tokenizer_language_var.get(),
             "search_term": self.term_var.get(),
             "context_chars": int(self.context_var.get()),
             "kwic_mode": self.kwic_mode_var.get(),
@@ -3469,13 +3684,26 @@ class KWICApp(tk.Tk):
         self.tree.configure(displaycolumns=display_columns)
 
     def set_tokenizer_from_ui(self):
-        set_tokenizer_engine(self.tokenizer_engine_var.get())
+        set_tokenizer_engine(self.tokenizer_engine_var.get(), self.tokenizer_language_var.get())
         for page in self.pages:
             page.tokens = None
             page.token_pos = None
             if hasattr(page, "_token_records"):
                 delattr(page, "_token_records")
-        self.status_var.set(f"Tokenizer set to {self.tokenizer_engine_var.get()}.")
+        language = self.tokenizer_language_var.get() if self.tokenizer_engine_var.get() == "stanford" else "Japanese"
+        self.status_var.set(f"Tokenizer set to {self.tokenizer_engine_var.get()} ({language}).")
+
+    def open_stanford_model_manager(self):
+        StanfordModelManagerWindow(self)
+
+    def stanford_models_changed(self):
+        """Drop cached Java taggers and token records after model changes."""
+        for tagger in STANFORD_TAGGERS.values():
+            if tagger is not False:
+                tagger.close()
+        STANFORD_TAGGERS.clear()
+        if self.tokenizer_engine_var.get() == "stanford":
+            self.set_tokenizer_from_ui()
 
     def run_preprocessing(self):
         if not self.pages:
@@ -3490,6 +3718,8 @@ class KWICApp(tk.Tk):
         threading.Thread(target=self._preprocess_worker, daemon=True).start()
 
     def _preprocess_worker(self):
+        started = time.perf_counter()
+        LOGGER.info("Starting pre-processing text_units=%d", len(self.pages))
         try:
             total_tokens = 0
             for index, page in enumerate(self.pages, start=1):
@@ -3500,8 +3730,15 @@ class KWICApp(tk.Tk):
                 total_tokens += len(records)
                 if index % 25 == 0:
                     self.events.put(("status", f"Pre-processed {index}/{len(self.pages)} text units..."))
+            LOGGER.info(
+                "Finished pre-processing text_units=%d tokens=%d elapsed=%.3fs",
+                len(self.pages),
+                total_tokens,
+                time.perf_counter() - started,
+            )
             self.events.put(("preprocessed", total_tokens, None))
         except Exception as exc:
+            LOGGER.exception("Pre-processing failed after %.3fs", time.perf_counter() - started)
             self.events.put(("preprocessed", 0, exc))
 
     def clear_index(self):
@@ -3530,15 +3767,18 @@ class KWICApp(tk.Tk):
         thread.start()
 
     def _index_worker(self):
+        started = time.perf_counter()
         pages = []
         errors = []
 
         worker_count = min(4, len(self.pdf_paths))
         futures = {}
+        LOGGER.info("Starting indexing sources=%d process_workers=%d", len(self.pdf_paths), worker_count)
 
         try:
             with ProcessPoolExecutor(max_workers=worker_count) as executor:
                 for path in self.pdf_paths:
+                    LOGGER.debug("Submitting source for indexing path=%s", path)
                     if path.suffix.casefold() == ".txt":
                         settings = self.txt_parse_settings.get(str(path.resolve()), DEFAULT_TXT_PARSE_SETTINGS)
                         future = executor.submit(extract_text_corpus_pages_job, str(path), settings)
@@ -3557,10 +3797,19 @@ class KWICApp(tk.Tk):
                             errors.append(f"{path.name}: no XML-like H1-H5 documents found.")
                         pages.extend(pdf_pages)
                     except Exception as exc:
+                        LOGGER.exception("Indexing failed path=%s", path)
                         errors.append(f"{path.name}: {exc}")
         except BrokenProcessPool as exc:
+            LOGGER.exception("Indexing process pool failed")
             errors.append(f"PDF parsing process failed: {exc}")
 
+        LOGGER.info(
+            "Finished indexing sources=%d text_units=%d errors=%d elapsed=%.3fs",
+            len(self.pdf_paths),
+            len(pages),
+            len(errors),
+            time.perf_counter() - started,
+        )
         self.events.put(("indexed", pages, errors))
 
     def run_search(self):
@@ -3604,10 +3853,20 @@ class KWICApp(tk.Tk):
         return kwargs
 
     def _search_worker(self, mode, kwargs):
+        started = time.perf_counter()
+        LOGGER.info("Starting search mode=%s offset=%s limit=%s", mode, kwargs.get("offset"), kwargs.get("limit"))
         try:
             rows, has_more, label = self.perform_search(mode, kwargs)
+            LOGGER.info(
+                "Finished search mode=%s rows=%d has_more=%s elapsed=%.3fs",
+                mode,
+                len(rows),
+                has_more,
+                time.perf_counter() - started,
+            )
             self.events.put(("search_done", rows, label, mode, kwargs["offset"], kwargs["limit"], has_more, None))
         except Exception as exc:
+            LOGGER.exception("Search failed mode=%s after %.3fs", mode, time.perf_counter() - started)
             self.events.put(("search_done", [], "", mode, kwargs.get("offset", 0), kwargs.get("limit", 0), False, exc))
 
     def perform_search(self, mode, kwargs):
@@ -4323,9 +4582,8 @@ class KWICApp(tk.Tk):
         if not self.pages:
             messagebox.showwarning("Not indexed", "Index sources before analyzing.")
             return
-        try:
-            require_tokenizer(self)
-        except RuntimeError:
+        if self.analysis_running:
+            messagebox.showinfo("Analysis", "An analysis is already running.")
             return
         CooccurrenceSettingsWindow(self)
 
@@ -4384,13 +4642,12 @@ class KWICApp(tk.Tk):
         KeywordComparisonWindow(self, self.analysis_title(), rows)
 
     def build_cooccurrence_network(self, settings):
+        if self.analysis_running:
+            messagebox.showinfo("Analysis", "An analysis is already running.")
+            return
         self.analysis_level_var.set(settings["analysis_level"])
         scoped_pages = self.analysis_pages()
         if not scoped_pages:
-            return
-        try:
-            tokenizer = require_tokenizer(self)
-        except RuntimeError:
             return
 
         self.top_terms_var.set(settings["top_terms"])
@@ -4424,46 +4681,76 @@ class KWICApp(tk.Tk):
         unit = settings["unit"]
         window_size = max(10, int(settings["window_size"]))
         pos_filter = settings["pos_filter"]
+        network_args = {
+            "top_terms": limit,
+            "top_edges": top_edges,
+            "min_score": min_score,
+            "min_term_count": min_term_count,
+            "max_term_percent": max_term_percent,
+            "min_cooccurrences": min_cooc,
+            "metric": metric,
+            "unit": unit,
+            "window_size": window_size,
+            "join_rules": list(self.join_rules),
+            "excluded_words": self.exclude_words,
+            "pos_filter": list(pos_filter),
+            "min_term_frequency": min_term_count,
+            "max_term_frequency": max_term_count,
+            "min_unit_frequency": min_unit_count,
+            "max_unit_frequency": max_unit_count,
+            "ignore_top_terms": ignore_top_terms,
+        }
+        self.analysis_running = True
+        self.start_busy()
+        self.status_var.set("Building co-occurrence network in worker thread...")
+        analysis_title = self.analysis_title()
+        LOGGER.info(
+            "Starting co-occurrence analysis pages=%d unit=%s metric=%s top_terms=%d",
+            len(scoped_pages),
+            unit,
+            metric,
+            limit,
+        )
+        threading.Thread(
+            target=self._cooccurrence_worker,
+            args=(scoped_pages, analysis_title, settings, network_args),
+            daemon=True,
+            name="cooccurrence-worker",
+        ).start()
+
+    def _cooccurrence_worker(self, scoped_pages, analysis_title, settings, network_args):
+        started = time.perf_counter()
         try:
+            tokenizer = require_tokenizer()
+            LOGGER.info("Co-occurrence tokenizer ready engine=%s", tokenizer)
             edges, node_weights, metadata = cooccurrence_network(
                 scoped_pages,
-                top_terms=limit,
-                top_edges=top_edges,
-                min_score=min_score,
-                min_term_count=min_term_count,
-                max_term_percent=max_term_percent,
-                min_cooccurrences=min_cooc,
-                metric=metric,
-                unit=unit,
-                window_size=window_size,
-                join_rules=self.join_rules,
-                excluded_words=self.exclude_words,
-                pos_filter=pos_filter,
-                min_term_frequency=min_term_count,
-                max_term_frequency=max_term_count,
-                min_unit_frequency=min_unit_count,
-                max_unit_frequency=max_unit_count,
-                ignore_top_terms=ignore_top_terms,
+                **network_args,
             )
-        except RuntimeError as exc:
-            messagebox.showerror("Tokenizer unavailable", str(exc), parent=self)
-            return
-        CooccurrenceWindow(
-            self,
-            self.analysis_title(),
-            scoped_pages,
-            edges,
-            node_weights,
-            metadata,
-            min_score,
-            color_mode=settings["color_mode"],
-            edge_width=settings["edge_width"],
-            edge_labels=settings["edge_labels"],
-            mst_highlight=settings["mst_highlight"],
-            mst_only=settings["mst_only"],
-            small_nodes=settings["small_nodes"],
-        )
-        self.status_var.set(f"Co-occurrence network ready ({tokenizer}).")
+            LOGGER.info(
+                "Finished co-occurrence analysis tokenizer=%s edges=%d nodes=%d elapsed=%.3fs",
+                tokenizer,
+                len(edges),
+                len(node_weights),
+                time.perf_counter() - started,
+            )
+            self.events.put(
+                (
+                    "cooccurrence_done",
+                    analysis_title,
+                    scoped_pages,
+                    edges,
+                    node_weights,
+                    metadata,
+                    settings,
+                    network_args["min_score"],
+                    tokenizer,
+                    None,
+                )
+            )
+        except Exception as exc:
+            LOGGER.exception("Co-occurrence analysis failed after %.3fs", time.perf_counter() - started)
+            self.events.put(("cooccurrence_done", analysis_title, None, None, None, None, settings, 0, "", exc))
 
     def _process_events(self):
         try:
@@ -4506,6 +4793,41 @@ class KWICApp(tk.Tk):
                         self.status_var.set(f"Matches {offset + 1}-{end} for {label}.{more}")
                     else:
                         self.status_var.set(f"No matches for {label}.")
+                elif event[0] == "cooccurrence_done":
+                    (
+                        _event_name,
+                        title,
+                        scoped_pages,
+                        edges,
+                        node_weights,
+                        metadata,
+                        settings,
+                        min_score,
+                        tokenizer,
+                        error,
+                    ) = event
+                    self.analysis_running = False
+                    self.stop_busy()
+                    if error:
+                        messagebox.showerror("Co-occurrence analysis failed", str(error), parent=self)
+                        self.status_var.set("Co-occurrence analysis failed.")
+                        continue
+                    CooccurrenceWindow(
+                        self,
+                        title,
+                        scoped_pages,
+                        edges,
+                        node_weights,
+                        metadata,
+                        min_score,
+                        color_mode=settings["color_mode"],
+                        edge_width=settings["edge_width"],
+                        edge_labels=settings["edge_labels"],
+                        mst_highlight=settings["mst_highlight"],
+                        mst_only=settings["mst_only"],
+                        small_nodes=settings["small_nodes"],
+                    )
+                    self.status_var.set(f"Co-occurrence network ready ({tokenizer}).")
                 elif event[0] == "preprocessed":
                     total_tokens, error = event[1], event[2]
                     self.stop_busy()
@@ -4540,6 +4862,172 @@ class KWICApp(tk.Tk):
             pass
 
         self.after(100, self._process_events)
+
+
+class StanfordModelManagerWindow(tk.Toplevel):
+    """Embedded manager for the Stanford POS Tagger Java distribution."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.parent_app = parent
+        self.title("Stanford POS Models")
+        self.geometry("680x590")
+        self.minsize(600, 480)
+        self.transient(parent)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.events = queue.Queue()
+        self.downloading = False
+        self.language_vars = {}
+        self.status_vars = {}
+        self.status_var = tk.StringVar(value="Select languages, then download the Stanford bundle.")
+        self.model_dir_var = tk.StringVar(value=f"Installed at {stanford_tagger_home()}")
+        self.download_button = None
+        self._build_ui()
+        self.refresh_status()
+        self.after(100, self._process_events)
+
+    def _build_ui(self):
+        outer = ttk.Frame(self, padding=12)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(
+            outer,
+            text=(
+                "Download the Stanford POS Tagger 4.2.0 bundle. QWIK keeps one Java "
+                "tagger server alive and reuses it across the corpus. Java 8+ is required."
+            ),
+            wraplength=630,
+        ).pack(anchor=tk.W)
+        ttk.Label(outer, textvariable=self.model_dir_var, foreground="#555555", wraplength=570).pack(
+            anchor=tk.W, pady=(5, 12)
+        )
+
+        language_frame = ttk.LabelFrame(outer, text="Language models", padding=8)
+        language_frame.pack(fill=tk.BOTH, expand=True)
+        language_frame.columnconfigure(1, weight=1)
+        ttk.Label(language_frame, text="Download").grid(row=0, column=0, sticky=tk.W, padx=(0, 20))
+        ttk.Label(language_frame, text="Language").grid(row=0, column=1, sticky=tk.W)
+        ttk.Label(language_frame, text="Status").grid(row=0, column=2, sticky=tk.W, padx=(20, 0))
+
+        for row, (label, language, _model) in enumerate(STANFORD_LANGUAGE_OPTIONS, start=1):
+            selected = tk.BooleanVar(value=language in {"en", "zh", "de"})
+            status = tk.StringVar(value="Checking...")
+            self.language_vars[language] = selected
+            self.status_vars[language] = status
+            ttk.Checkbutton(language_frame, variable=selected).grid(row=row, column=0, sticky=tk.W)
+            ttk.Label(language_frame, text=f"{label} ({language})").grid(row=row, column=1, sticky=tk.W, pady=2)
+            ttk.Label(language_frame, textvariable=status).grid(row=row, column=2, sticky=tk.W, padx=(20, 0))
+
+        actions = ttk.Frame(outer)
+        actions.pack(fill=tk.X, pady=(12, 8))
+        ttk.Button(actions, text="Select common", command=self.select_common).pack(side=tk.LEFT)
+        ttk.Button(actions, text="Refresh", command=self.refresh_status).pack(side=tk.LEFT, padx=(6, 0))
+        self.download_button = ttk.Button(actions, text="Download selected", command=self.download_selected)
+        self.download_button.pack(side=tk.RIGHT)
+
+        status_frame = ttk.LabelFrame(outer, text="Activity", padding=8)
+        status_frame.pack(fill=tk.X)
+        ttk.Label(status_frame, textvariable=self.status_var, wraplength=570).pack(anchor=tk.W)
+
+    def select_common(self):
+        for language, variable in self.language_vars.items():
+            variable.set(language in {"en", "ar", "zh"})
+
+    def refresh_status(self):
+        for language, variable in self.status_vars.items():
+            variable.set(stanford_model_status(language))
+        if not self.downloading:
+            if not shutil.which("java"):
+                self.status_var.set("Java 8+ is required to run the Stanford POS Tagger.")
+            else:
+                self.status_var.set("Select languages, then download the Stanford bundle.")
+            if self.download_button is not None:
+                self.download_button.configure(state=tk.NORMAL)
+
+    def download_selected(self):
+        if self.downloading:
+            return
+        selected = [language for language, variable in self.language_vars.items() if variable.get()]
+        if not selected:
+            messagebox.showwarning("No languages selected", "Select at least one language model.", parent=self)
+            return
+        self.downloading = True
+        self.download_button.configure(state=tk.DISABLED)
+        self.status_var.set("Preparing to download the Stanford POS Tagger bundle (about 75 MB)...")
+        threading.Thread(target=self._download_worker, args=(selected,), daemon=True).start()
+
+    def _download_worker(self, languages):
+        completed = []
+        errors = []
+        temporary_directory = None
+        try:
+            LOGGER.info("Starting Stanford POS bundle download url=%s", STANFORD_TAGGER_URL)
+            temporary_directory = Path(tempfile.mkdtemp(prefix="qwik-stanford-"))
+            archive_path = temporary_directory / "stanford-tagger.zip"
+            with urllib.request.urlopen(STANFORD_TAGGER_URL, timeout=60) as response, archive_path.open("wb") as archive:
+                total = int(response.headers.get("Content-Length", "0") or 0)
+                downloaded = 0
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    archive.write(chunk)
+                    downloaded += len(chunk)
+                    if total:
+                        percent = downloaded * 100 // total
+                        self.events.put(("status", f"Downloading Stanford POS bundle... {percent}%"))
+
+            extraction_directory = temporary_directory / "extracted"
+            extraction_directory.mkdir()
+            with zipfile.ZipFile(archive_path) as archive:
+                for member in archive.infolist():
+                    member_path = Path(member.filename)
+                    if member_path.is_absolute() or ".." in member_path.parts:
+                        raise RuntimeError("The Stanford download contained an unsafe archive path.")
+                archive.extractall(extraction_directory)
+            source_directory = next(
+                (path.parent for path in extraction_directory.rglob("stanford-postagger.jar")),
+                None,
+            )
+            if source_directory is None:
+                raise RuntimeError("The Stanford download did not contain stanford-postagger.jar.")
+            target_directory = stanford_tagger_home()
+            target_directory.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(source_directory, target_directory, dirs_exist_ok=True)
+            completed = languages
+            LOGGER.info("Finished Stanford POS bundle install directory=%s", target_directory)
+            self.events.put(("status", "Stanford POS bundle installed."))
+        except Exception as exc:
+            LOGGER.exception("Stanford POS bundle download failed")
+            errors.append(str(exc))
+        finally:
+            if temporary_directory is not None:
+                shutil.rmtree(temporary_directory, ignore_errors=True)
+        self.events.put(("complete", completed, errors))
+
+    def _process_events(self):
+        try:
+            while True:
+                event = self.events.get_nowait()
+                if event[0] == "status":
+                    self.status_var.set(event[1])
+                elif event[0] == "complete":
+                    completed, errors = event[1], event[2]
+                    self.downloading = False
+                    self.refresh_status()
+                    if completed:
+                        self.parent_app.stanford_models_changed()
+                    if errors:
+                        self.status_var.set(
+                            f"Downloaded {len(completed)} model(s); error: {errors[0]}"
+                        )
+                    else:
+                        self.status_var.set(f"Downloaded {len(completed)} model(s).")
+                    self.download_button.configure(state=tk.NORMAL)
+        except queue.Empty:
+            pass
+        if self.winfo_exists():
+            self.after(100, self._process_events)
 
 
 class AnalysisDashboardWindow(tk.Toplevel):
@@ -6045,6 +6533,10 @@ class CooccurrenceWindow(tk.Toplevel):
         self.edge_item_ids = {}
         self.mst_only_var = tk.BooleanVar(value=mst_only)
         self.node_item_ids = {}
+        self._draw_queue = queue.Queue()
+        self._draw_pending = False
+        self._draw_generation = 0
+        self._draw_dirty = False
         self._build_ui(title)
 
     def _build_ui(self, title):
@@ -6101,6 +6593,7 @@ class CooccurrenceWindow(tk.Toplevel):
         self.refresh_edge_table()
 
         self.after(100, self.draw_network)
+        self.after(100, self._process_draw_events)
 
     def mst_edges(self, edges=None):
         edges = list(self.edges if edges is None else edges)
@@ -6336,24 +6829,137 @@ class CooccurrenceWindow(tk.Toplevel):
         return positions
 
     def draw_network(self):
-        self.canvas.delete("all")
-        self.node_item_ids = {}
-        edges = self.visible_edges()
+        """Schedule expensive graph layout work away from Tk's main thread."""
+        edges = list(self.visible_edges())
         if not edges:
-            self.canvas.create_text(20, 20, anchor=tk.NW, text="No co-occurrences found.")
+            self._draw_generation += 1
+            self._draw_pending = False
+            self._draw_dirty = False
+            self._render_network(None)
+            return
+        if self._draw_pending:
+            self._draw_dirty = True
             return
 
         width = max(self.canvas.winfo_width(), 600)
         height = max(self.canvas.winfo_height(), 500)
-
         nodes = self.visible_nodes(edges)
-        node_colors = self.node_colors(nodes, edges)
-        positions = self.layout_positions(nodes, edges, width, height)
+        self._draw_generation += 1
+        generation = self._draw_generation
+        self._draw_pending = True
+        threading.Thread(
+            target=self._prepare_network_draw,
+            args=(generation, edges, nodes, width, height),
+            daemon=True,
+            name="network-layout-worker",
+        ).start()
+
+    def _prepare_network_draw(self, generation, edges, nodes, width, height):
+        started = time.perf_counter()
+        try:
+            node_colors = self.node_colors(nodes, edges)
+            positions = self.layout_positions(nodes, edges, width, height)
+            mst = {tuple(sorted((edge.left, edge.right))) for edge in self.mst_edges(self.edges)}
+            community_by_node = {}
+            if self.color_mode in {
+                "Modularity communities",
+                "Random-walk communities",
+                "Betweenness communities",
+            }:
+                for index, group in enumerate(self.community_memberships(nodes, edges)):
+                    for node in group:
+                        community_by_node[node] = index
+            self._draw_queue.put(
+                (
+                    "ready",
+                    generation,
+                    edges,
+                    nodes,
+                    node_colors,
+                    positions,
+                    mst,
+                    community_by_node,
+                    width,
+                    height,
+                    None,
+                )
+            )
+            LOGGER.debug(
+                "Prepared co-occurrence graph layout nodes=%d edges=%d elapsed=%.3fs",
+                len(nodes),
+                len(edges),
+                time.perf_counter() - started,
+            )
+        except Exception as exc:
+            LOGGER.exception("Network graph layout failed after %.3fs", time.perf_counter() - started)
+            self._draw_queue.put(("ready", generation, None, None, None, None, None, None, 0, 0, exc))
+
+    def _process_draw_events(self):
+        try:
+            while True:
+                event = self._draw_queue.get_nowait()
+                if event[0] != "ready":
+                    continue
+                (
+                    _event_name,
+                    generation,
+                    edges,
+                    nodes,
+                    node_colors,
+                    positions,
+                    mst,
+                    community_by_node,
+                    width,
+                    height,
+                    error,
+                ) = event
+                if generation != self._draw_generation:
+                    continue
+                self._draw_pending = False
+                if error:
+                    self._render_network(None)
+                    self.canvas.create_text(20, 20, anchor=tk.NW, text=f"Network layout failed: {error}")
+                    continue
+                self._render_network(
+                    edges,
+                    nodes,
+                    node_colors,
+                    positions,
+                    mst,
+                    community_by_node,
+                )
+                if self._draw_dirty:
+                    self._draw_dirty = False
+                    self.draw_network()
+        except queue.Empty:
+            pass
+        if self.winfo_exists():
+            self.after(100, self._process_draw_events)
+
+    def _render_network(
+        self,
+        edges,
+        nodes=None,
+        node_colors=None,
+        positions=None,
+        mst=None,
+        community_by_node=None,
+    ):
+        self.canvas.delete("all")
+        self.node_item_ids = {}
+        if not edges:
+            self.canvas.create_text(20, 20, anchor=tk.NW, text="No co-occurrences found.")
+            return
+
+        nodes = nodes or self.visible_nodes(edges)
+        node_colors = node_colors or self.node_colors(nodes, edges)
+        positions = positions or self.layout_positions(nodes, edges, max(self.canvas.winfo_width(), 600), max(self.canvas.winfo_height(), 500))
 
         visible = set(nodes)
         max_score = max((edge.score for edge in edges), default=1)
         min_score = min((edge.score for edge in edges), default=0)
-        mst = {tuple(sorted((edge.left, edge.right))) for edge in self.mst_edges(self.edges)}
+        mst = mst or {tuple(sorted((edge.left, edge.right))) for edge in self.mst_edges(self.edges)}
+        community_by_node = community_by_node or {}
         for edge in edges:
             if edge.left not in visible or edge.right not in visible:
                 continue
@@ -6369,10 +6975,9 @@ class CooccurrenceWindow(tk.Toplevel):
                 width_px += 2
             fill = "#333333" if self.mst_highlight and is_mst else ("#4b647f" if edge_strength > 0.7 else "#93a9bf")
             dash = None
-            if self.color_mode in {"Modularity communities", "Random-walk communities", "Betweenness communities"}:
-                memberships = self.community_memberships(nodes, edges)
-                left_group = next((index for index, group in enumerate(memberships) if edge.left in group), None)
-                right_group = next((index for index, group in enumerate(memberships) if edge.right in group), None)
+            if community_by_node:
+                left_group = community_by_node.get(edge.left)
+                right_group = community_by_node.get(edge.right)
                 if left_group != right_group:
                     dash = (4, 4)
             self.canvas.create_line(x1, y1, x2, y2, fill=fill, width=width_px, dash=dash)
@@ -6936,6 +7541,9 @@ def open_file_with_system_viewer(path):
 
 def main():
     """Launch the QWIK desktop application."""
+    verbose = any(argument in {"--verbose", "--debug"} for argument in sys.argv[1:])
+    configure_logging(verbose=verbose)
+    LOGGER.info("Starting QWIK python=%s tokenizer=%s", sys.executable, TOKENIZER_ENGINE)
     KWICApp().mainloop()
 
 

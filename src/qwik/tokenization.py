@@ -9,11 +9,21 @@ the core depend on a particular engine.
 from __future__ import annotations
 
 import re
+import logging
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
 import unicodedata
 from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from .models import Token
+
+LOGGER = logging.getLogger("qwik.tokenization")
 
 
 class Tokenizer(Protocol):
@@ -75,14 +85,36 @@ def normalize_pos(pos1: Any, pos2: Any = "") -> str:
     pos1, pos2 = str(pos1), str(pos2)
     categories = {
         "PROPN": "Proper noun", "NOUN": "Noun", "名詞": "Noun",
+        "NN": "Noun", "NNS": "Noun", "NNP": "Proper noun", "NNPS": "Proper noun",
+        "NR": "Noun", "NT": "Noun", "FW": "Noun",
         "VERB": "Verb", "動詞": "Verb", "ADJ": "Adjective", "形容詞": "Adjective", "形状詞": "Adjective",
+        "VB": "Verb", "VBD": "Verb", "VBG": "Verb", "VBN": "Verb", "VBP": "Verb", "VBZ": "Verb",
+        "JJ": "Adjective", "JJR": "Adjective", "JJS": "Adjective",
         "ADV": "Adverb", "副詞": "Adverb", "連体詞": "Adnominal",
+        "RB": "Adverb", "RBR": "Adverb", "RBS": "Adverb", "WRB": "Adverb",
         "CCONJ": "Conjunction", "SCONJ": "Conjunction", "接続詞": "Conjunction",
+        "CC": "Conjunction",
         "INTJ": "Interjection", "感動詞": "Interjection", "接頭辞": "Prefix", "接尾辞": "Suffix",
+        "UH": "Interjection",
         "ADP": "Particle", "PART": "Particle", "助詞": "Particle", "AUX": "Auxiliary", "助動詞": "Auxiliary",
+        "IN": "Particle", "TO": "Particle", "RP": "Particle", "MD": "Auxiliary",
     }
     if pos1 in {"PROPN"} or (pos1 in {"名詞", "NOUN"} and pos2 in {"固有名詞", "Proper noun", "PROPN"}):
         return "Proper noun"
+    if pos1 in categories:
+        return categories[pos1]
+    if pos1.startswith(("NN", "DTNN", "NR", "NT")):
+        return "Noun"
+    if pos1.startswith(("VB", "PV", "IV", "CV")) or pos1.endswith(("_SUBJ", "_OBJ")):
+        return "Verb"
+    if pos1.startswith("JJ"):
+        return "Adjective"
+    if pos1.startswith(("RB", "AD")):
+        return "Adverb"
+    if pos1 in {"VV", "VC"}:
+        return "Verb"
+    if pos1 == "VA":
+        return "Adjective"
     return categories.get(pos1, "Other")
 
 
@@ -170,4 +202,209 @@ class FugashiTokenizer:
         return tuple(tokens)
 
 
+STANFORD_TAGGER_VERSION = "4.2.0"
+STANFORD_TAGGER_URL = "https://nlp.stanford.edu/software/stanford-tagger-4.2.0.zip"
+STANFORD_MODEL_FILES = {
+    "en": "models/english-left3words-distsim.tagger",
+    "ar": "models/arabic.tagger",
+    "zh": "models/chinese-distsim.tagger",
+    "fr": "models/french-ud.tagger",
+    "de": "models/german-ud.tagger",
+    "es": "models/spanish-ud.tagger",
+}
+STANFORD_PRETOKENIZED_LANGUAGES = {"fr", "de", "es", "zh"}
+
+
+def stanford_tagger_home() -> Path:
+    configured = os.environ.get("QWIK_STANFORD_HOME", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / ".qwik" / f"stanford-postagger-full-{STANFORD_TAGGER_VERSION}"
+
+
+def stanford_model_path(language: str, home: str | Path | None = None) -> Path:
+    language = str(language).strip().casefold() or "en"
+    relative = STANFORD_MODEL_FILES.get(language)
+    if relative is None:
+        raise ValueError(f"Stanford POS Tagger does not provide a bundled model for '{language}'.")
+    return Path(home or stanford_tagger_home()) / relative
+
+
+class StanfordPOSTagger:
+    """Persistent Java Stanford Maxent POS tagger adapter.
+
+    The Stanford distribution is intentionally kept outside the Python
+    environment. A single local Java server is reused for all text units so
+    the model is loaded once rather than once per page.
+    """
+
+    name = "stanford"
+
+    def __init__(
+        self,
+        language: str = "en",
+        *,
+        home: str | Path | None = None,
+        java_command: str | None = None,
+        model: str | Path | None = None,
+    ) -> None:
+        self.language = str(language).strip().casefold() or "en"
+        self.home = Path(home or stanford_tagger_home()).expanduser()
+        self.jar = self.home / "stanford-postagger.jar"
+        self.model_path = Path(model).expanduser() if model else stanford_model_path(self.language, self.home)
+        self.java_command = java_command or shutil.which("java")
+        if not self.java_command:
+            raise RuntimeError("Stanford POS Tagger requires Java 8 or newer. Install Java and retry.")
+        if not self.jar.is_file() or not self.model_path.is_file():
+            raise RuntimeError(
+                "Stanford POS Tagger files are missing. "
+                "Download the Stanford POS model bundle from QWIK's Stanford POS Models window."
+            )
+
+        self._lock = threading.Lock()
+        self._process: subprocess.Popen[bytes] | None = None
+        self._connection: socket.socket | None = None
+        self._start_server()
+
+    def _start_server(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        command = [
+            self.java_command,
+            f"-Xmx{os.environ.get('QWIK_STANFORD_JAVA_HEAP', '1024m' if self.language == 'de' else '300m')}",
+            "-cp",
+            str(self.jar),
+            "edu.stanford.nlp.tagger.maxent.MaxentTaggerServer",
+            "-model",
+            str(self.model_path),
+            "-port",
+            str(port),
+            "-encoding",
+            "utf-8",
+        ]
+        if self.language in STANFORD_PRETOKENIZED_LANGUAGES:
+            command.extend(["-tokenize", "false"])
+        LOGGER.info("Starting Stanford POS server language=%s model=%s", self.language, self.model_path.name)
+        try:
+            self._process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if self._process.poll() is not None:
+                    raise RuntimeError("The Stanford POS Tagger Java process exited during startup.")
+                try:
+                    self._connection = socket.create_connection(("127.0.0.1", port), timeout=0.5)
+                    self._connection.settimeout(120)
+                    LOGGER.info("Stanford POS server ready language=%s", self.language)
+                    return
+                except OSError:
+                    time.sleep(0.1)
+            raise RuntimeError("Timed out waiting for the Stanford POS Tagger server.")
+        except Exception:
+            self.close()
+            raise
+
+    def tokenize(self, text: str) -> tuple[Token, ...]:
+        """Tag raw text and translate Stanford's ``word_TAG`` output."""
+        if not text:
+            return ()
+        started = time.perf_counter()
+        with self._lock:
+            if self._connection is None:
+                raise RuntimeError("The Stanford POS Tagger server is not running.")
+            try:
+                request_text = _pretokenize_text(text, self.language) if self.language in STANFORD_PRETOKENIZED_LANGUAGES else str(text)
+                self._connection.sendall((request_text.replace("\n", " ") + "\n").encode("utf-8"))
+                output = self._read_response().decode("utf-8", errors="replace").strip()
+            except (OSError, UnicodeError) as exc:
+                raise RuntimeError("The Stanford POS Tagger server stopped responding.") from exc
+
+        tokens: list[Token] = []
+        for tagged in output.split():
+            separator = next((candidate for candidate in ("_", "/", "#") if candidate in tagged), "")
+            if not separator:
+                continue
+            surface, tag = tagged.rsplit(separator, 1)
+            surface = normalize_text(surface)
+            tag = normalize_text(tag)
+            if not surface or _is_punctuation(surface):
+                continue
+            tokens.append(
+                Token(
+                    position=len(tokens),
+                    surface=surface,
+                    lemma=surface,
+                    normalized=normalize_token(surface),
+                    pos_raw=tag,
+                    pos=normalize_pos(tag),
+                )
+            )
+        LOGGER.debug(
+            "Stanford POS tagged language=%s chars=%d tokens=%d elapsed=%.3fs",
+            self.language,
+            len(text),
+            len(tokens),
+            time.perf_counter() - started,
+        )
+        return tuple(tokens)
+
+    def _read_response(self) -> bytes:
+        assert self._connection is not None
+        chunks = bytearray()
+        self._connection.settimeout(120)
+        first = self._connection.recv(65536)
+        if not first:
+            raise OSError("Stanford POS server closed the connection")
+        chunks.extend(first)
+        # MaxentTaggerServer writes a response without a line delimiter. The
+        # short idle timeout is the only framing available on this protocol;
+        # the normal request timeout remains long for slow or large pages.
+        self._connection.settimeout(0.05)
+        while True:
+            try:
+                chunk = self._connection.recv(65536)
+            except socket.timeout:
+                return bytes(chunks)
+            if not chunk:
+                return bytes(chunks)
+            chunks.extend(chunk)
+
+    def close(self) -> None:
+        connection, process = self._connection, self._process
+        self._connection = None
+        self._process = None
+        if connection is not None:
+            try:
+                connection.close()
+            except OSError:
+                pass
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _is_punctuation(value: str) -> bool:
+    return bool(value) and all(unicodedata.category(character).startswith("P") for character in value)
+
+
+def _pretokenize_text(value: str, language: str) -> str:
+    """Provide whitespace tokenization for Stanford's UD model variants."""
+    if language == "zh":
+        pieces = re.findall(r"[\u3400-\u9fff]|[A-Za-z0-9_]+|[^\w\s]", str(value), flags=re.UNICODE)
+    else:
+        pieces = re.findall(r"\w+|[^\w\s]", str(value), flags=re.UNICODE)
+    return " ".join(pieces)
+
+
 DEFAULT_TOKENIZERS.register("fugashi", FugashiTokenizer)
+DEFAULT_TOKENIZERS.register("stanford", StanfordPOSTagger)

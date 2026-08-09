@@ -2,11 +2,15 @@
 
 QWIK is a local desktop application for searching and analyzing text in PDF and TXT sources. It provides a visual keyword-in-context (KWIC) workflow with PDF page previews and highlights, document metadata, tokenization options, frequency and co-occurrence views, BibTeX matching, coding tools, and locally saved project databases.
 
+The project is mainly aimed at Japanese and European-language texts. Japanese
+analysis uses fugashi/IPADIC; the multilingual POS path uses the Stanford POS
+Tagger for English, Arabic, Chinese, French, German, and Spanish.
+
 QWIK supports macOS and Windows. It uses Python’s Tkinter desktop UI and PyMuPDF for PDF access. It is a desktop GUI, not a hosted service.
 
 ## Default installation and features
 
-The normal installation includes the core QWIK GUI and these runtime dependencies: PyMuPDF, NetworkX, fugashi/ipadic, and SudachiPy with its core dictionary.
+The normal installation includes the core QWIK GUI and these runtime dependencies: PyMuPDF and fugashi/ipadic. The Stanford POS Tagger is a separate Java runtime bundle downloaded from its **Stanford POS Models** window.
 
 The default GUI provides:
 
@@ -14,6 +18,7 @@ The default GUI provides:
 - KWIC search with Literal, Regex, Normalized, and Lemma modes.
 - Character, token, or sentence context, with page as the default analysis unit.
 - A fugashi/IPADIC tokenizer for Japanese morphological analysis.
+- Stanford POS Tagger integration for English, Arabic, Chinese, French, German, and Spanish.
 - Metadata editing, BibTeX loading/matching, codebooks, variants, join words, and exclude-word lists.
 - Term-frequency, collocate, subcorpus-keyword, co-occurrence, and analysis-dashboard views.
 - CSV and GraphML exports, plus local project save/reopen.
@@ -23,6 +28,14 @@ Semantic embeddings and semantic search are experimental. They are not installed
 ```bash
 uv sync --extra semantic
 ```
+
+The Stanford POS Tagger requires Java 8 or newer. Use the **Stanford POS
+Models** button inside QWIK to download its approximately 75 MB model bundle.
+The application keeps a local Java tagger server alive and reuses it across
+text units, so the model is loaded only once. Japanese projects should
+continue using fugashi/IPADIC. Stanford’s current bundle provides trained
+models for English, Arabic, Chinese, French, German, and Spanish; other
+languages remain unsupported unless a compatible model is supplied.
 
 Ollama translation is also experimental. It requires a local Ollama installation, the `qwen2.5:14b` model (or the model configured by the application), and a locally reachable Ollama server at `http://127.0.0.1:11434`. Selected text is sent only to that local endpoint. QWIK does not provide or install Ollama models.
 
@@ -62,6 +75,14 @@ Run the application through the managed environment:
 uv run qwik
 ```
 
+QWIK writes lifecycle and worker progress to the terminal. For detailed
+diagnostics, use either of these forms:
+
+```bash
+uv run qwik --verbose
+QWIK_LOG_LEVEL=DEBUG uv run qwik
+```
+
 ## Run
 
 After syncing QWIK through uv, launch it with:
@@ -69,6 +90,10 @@ After syncing QWIK through uv, launch it with:
 ```bash
 uv run qwik
 ```
+
+Use `uv run qwik --verbose` when diagnosing slow indexing, tokenization, or
+network analysis. The co-occurrence calculation and Stanford server startup
+run in background workers so the Tkinter window remains responsive.
 
 On Windows PowerShell, the same command is:
 

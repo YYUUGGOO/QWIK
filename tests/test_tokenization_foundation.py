@@ -1,10 +1,12 @@
 from pathlib import Path
+import threading
 
 import pytest
 
 from qwik.models import HeadingPath, Source, TextUnit, Token
 from qwik.tokenization import (
     FugashiTokenizer,
+    StanfordPOSTagger,
     TokenizerRegistry,
     keep_token,
     normalize_pos,
@@ -60,3 +62,34 @@ def test_fugashi_tokenizer_uses_ipadic_and_preserves_morphology():
     assert tokens[0].pos_raw == "名詞,固有名詞,地域,一般"
     assert next(token for token in tokens if token.surface == "し").lemma == "する"
     assert [token.position for token in tokens] == list(range(len(tokens)))
+
+
+def test_stanford_tokenizer_adapts_tagged_socket_output_without_java():
+    class FakeConnection:
+        def __init__(self):
+            self.calls = 0
+
+        def sendall(self, _payload):
+            return None
+
+        def settimeout(self, _timeout):
+            return None
+
+        def recv(self, _size):
+            if self.calls:
+                return b""
+            self.calls += 1
+            return b"The_DT book_NN runs_VBZ ._.\n"
+
+    tokenizer = StanfordPOSTagger.__new__(StanfordPOSTagger)
+    tokenizer.language = "en"
+    tokenizer._lock = threading.Lock()
+    tokenizer._connection = FakeConnection()
+    tokens = tokenizer.tokenize("The book runs.")
+
+    assert [token.surface for token in tokens] == ["The", "book", "runs"]
+    assert tokens[1].lemma == "book"
+    assert tokens[1].normalized == "book"
+    assert tokens[1].pos == "Noun"
+    assert tokens[2].pos == "Verb"
+    assert tokens[1].pos_raw == "NN"

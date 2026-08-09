@@ -89,3 +89,7 @@ Please read [the contribution guide](.github/CONTRIBUTING.md) before opening a p
 ## License
 
 QWIK is released under the [MIT License](LICENSE).
+
+## Acknowledgments
+
+QWIK came mainly into existence because MacOS Support for the text-mining tool [KhCoder](https://github.com/ko-ichi-h/khcoder) is commercial and the source code itself was closed. My aim was to create somewhat of an interoperability between the two toolsets thus QWIK and KhCoder share a significant amount of core ideas.

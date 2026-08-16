@@ -149,5 +149,5 @@ QWIK was inspired broadly by the text-mining tool [KH Coder](https://github.com/
 
 A central aim is interoperability between QWIK and KH Coder. Where full
 interoperability is not yet possible, QWIK aims to remain compatible with KH
-Coder's conventions—especially its TXT corpus structuring and coding system. QWIK is an independent
+Coder's conventions, especially its TXT corpus structuring and coding system. QWIK is an independent
 project and is not affiliated with KH Coder.

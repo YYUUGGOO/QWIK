@@ -3,6 +3,7 @@
 
 import csv
 import base64
+import hashlib
 import html
 import json
 import logging
@@ -21,6 +22,7 @@ import time
 import tkinter as tk
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from collections import Counter, defaultdict
@@ -195,6 +197,7 @@ class TextUnit:
     reference_start: int | None = None
     tokens: list[str] | None = None
     token_pos: list[tuple[str, str]] | None = None
+    paragraph_starts: list[int] | None = None
 
     @property
     def path(self):
@@ -290,18 +293,53 @@ def compact_text(text):
 
 
 def find_reference_start(raw_text, normalized_text):
-    for raw_line in raw_text.splitlines():
+    """Return the offset in ``normalized_text`` of the first reference heading line."""
+    prefix_lines = []
+    for raw_line in str(raw_text).split("\n"):
         line = normalize_text(raw_line).strip(" .:：-—")
-        if not line:
-            continue
-        if line.casefold() in REFERENCE_HEADINGS:
-            offset = normalized_text.casefold().find(line.casefold())
-            return offset if offset >= 0 else None
+        if line and line.casefold() in REFERENCE_HEADINGS:
+            before = normalize_text("\n".join(prefix_lines))
+            offset = len(before) + 1 if before else 0
+            match = re.compile(re.escape(line), re.IGNORECASE).search(normalized_text, max(0, offset - 1))
+            return match.start() if match else None
+        prefix_lines.append(raw_line)
     return None
 
 
-def is_ascii(text):
-    return all(ord(char) < 128 for char in text)
+def join_paragraphs(raw_parts):
+    """Join paragraph strings with single spaces and return ``(text, starts)``."""
+    texts = [text for text in (normalize_text(part) for part in raw_parts) if text]
+    starts = []
+    offset = 0
+    for index, text in enumerate(texts):
+        if index:
+            offset += 1
+        starts.append(offset)
+        offset += len(text)
+    return " ".join(texts), starts
+
+
+def reference_start_within(source, start, end, piece_text):
+    """Map a source unit's reference offset into the piece covering ``source.text[start:end]``."""
+    reference = getattr(source, "reference_start", None)
+    if reference is None or reference >= end:
+        return None
+    if reference <= start:
+        return 0
+    before = normalize_text(source.text[start:reference])
+    value = len(before) + (1 if before else 0)
+    return min(value, len(piece_text))
+
+
+UNSPACED_SCRIPT_PATTERN = re.compile(
+    r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3005-\u3007\u3040-\u30ff"
+    r"\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af\U00020000-\U0003ffff]"
+)
+
+
+def is_unspaced_script(text):
+    """True when text contains a script whose words are not delimited by spaces."""
+    return UNSPACED_SCRIPT_PATTERN.search(str(text)) is not None
 
 
 def get_fugashi_tagger():
@@ -690,7 +728,7 @@ def tokenize_text_records(text):
             continue
         pos1, pos2, pos3, pos4, conj_type, conj_form = token_feature_parts(token)
         pos_raw = ",".join(part for part in (pos1, pos2, pos3, pos4) if part)
-        normalized = lemma.casefold() if is_ascii(lemma) else lemma
+        normalized = lemma.casefold()
         record = {
             "surface": surface or lemma,
             "lemma": lemma,
@@ -743,7 +781,7 @@ def record_value(record, target):
 def match_query(value, query, mode, ascii_flags=True):
     value = normalize_text(value or "")
     query = normalize_text(query or "")
-    flags = re.IGNORECASE if ascii_flags and is_ascii(query) else 0
+    flags = re.IGNORECASE if ascii_flags else 0
     if mode == "Regex":
         return re.search(query, value, flags) is not None
     comparable = value.casefold() if flags else value
@@ -791,7 +829,7 @@ def compile_wordlist_regexes(value):
     compiled = []
     for pattern in normalize_wordlist(value)["regexes"]:
         try:
-            compiled.append(re.compile(pattern))
+            compiled.append(re.compile(pattern, re.IGNORECASE))
         except re.error:
             continue
     return compiled
@@ -856,6 +894,10 @@ def normalize_join_rules(rules):
     return normalized
 
 
+def _folded_join_key(parts):
+    return tuple(normalize_text(part).casefold() for part in parts)
+
+
 def apply_join_rules(tokens, join_rules):
     if not join_rules:
         return tokens
@@ -865,7 +907,7 @@ def apply_join_rules(tokens, join_rules):
         matched = False
         for parts, joined in join_rules:
             end = index + len(parts)
-            if tuple(tokens[index:end]) == parts:
+            if tuple(token.casefold() for token in tokens[index:end]) == _folded_join_key(parts):
                 result.append(joined)
                 index = end
                 matched = True
@@ -885,7 +927,7 @@ def apply_join_rules_with_pos(token_pos_pairs, join_rules):
         matched = False
         for parts, joined in join_rules:
             end = index + len(parts)
-            if tuple(surface for surface, _pos in token_pos_pairs[index:end]) == parts:
+            if tuple(surface.casefold() for surface, _pos in token_pos_pairs[index:end]) == _folded_join_key(parts):
                 joined_pos = token_pos_pairs[index][1] if token_pos_pairs[index:end] else "Other"
                 result.append((joined, joined_pos))
                 index = end
@@ -908,7 +950,7 @@ def page_tokens(page, join_rules=None, excluded_words=None, pos_filter=None):
     tokens = [surface for surface, _pos in token_pos_pairs]
     if excluded_words:
         wordlist = normalize_wordlist(excluded_words)
-        excluded = {word.casefold() if is_ascii(word) else word for word in wordlist["words"]}
+        excluded = {normalize_text(word).casefold() for word in wordlist["words"]}
         regexes = compile_wordlist_regexes(wordlist)
         tokens = [token for token in tokens if token not in excluded]
         if regexes:
@@ -946,8 +988,15 @@ def keep_token(token):
 
 
 def source_document_id(path, suffix=""):
-    base = compact_text(str(Path(path).resolve()))
+    resolved = str(Path(path).resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:12]
+    base = f"{compact_text(resolved)}~{digest}"
     return f"{base}:{compact_text(suffix)}" if suffix else base
+
+
+def legacy_document_id(document_id):
+    """Return the pre-digest document ID so metadata saved by older versions still matches."""
+    return re.sub(r"~[0-9a-f]{12}(?=:|$)", "", document_id, count=1)
 
 
 def make_text_unit(
@@ -965,6 +1014,7 @@ def make_text_unit(
     document_id=None,
     document_date="",
     reference_start=None,
+    paragraph_starts=None,
 ):
     source_path = Path(source_path)
     headings = headings or {}
@@ -993,7 +1043,29 @@ def make_text_unit(
         document_date=document_date,
         text=text,
         reference_start=reference_start,
+        paragraph_starts=paragraph_starts,
     )
+
+
+def _derived_text_unit(source_unit, unit_type, index, start, end, text):
+    unit = make_text_unit(
+        source_unit.path,
+        source_unit.source_type,
+        unit_type,
+        index,
+        text,
+        page=source_unit.page,
+        char_start=source_unit.char_start + start,
+        char_end=source_unit.char_start + end,
+        headings={str(level): getattr(source_unit, f"h{level}") for level in range(1, 6)},
+        title=source_unit.title,
+        author=source_unit.author,
+        document_id=source_unit.document_id,
+        document_date=getattr(source_unit, "document_date", ""),
+        reference_start=reference_start_within(source_unit, start, end, text),
+    )
+    unit.unit_id = f"{source_unit.unit_id}:{unit_type.lower()}:{index}"
+    return unit
 
 
 def build_sentence_units(source_unit):
@@ -1002,48 +1074,25 @@ def build_sentence_units(source_unit):
         text = normalize_text(match.group(0))
         if not text:
             continue
-        units.append(
-            make_text_unit(
-                source_unit.path,
-                source_unit.source_type,
-                "Sentence",
-                index,
-                text,
-                page=source_unit.page,
-                char_start=source_unit.char_start + match.start(),
-                char_end=source_unit.char_start + match.end(),
-                headings={str(level): getattr(source_unit, f"h{level}") for level in range(1, 6)},
-                title=source_unit.title,
-                author=source_unit.author,
-                document_id=source_unit.document_id,
-                document_date=getattr(source_unit, "document_date", ""),
-            )
-        )
+        units.append(_derived_text_unit(source_unit, "Sentence", index, match.start(), match.end(), text))
     return units
 
 
 def build_paragraph_units(source_unit):
     units = []
-    for index, match in enumerate(re.finditer(r"\S(?:.*?)(?=\n\s*\n|\Z)", source_unit.text, re.DOTALL), start=1):
-        text = normalize_text(match.group(0))
+    starts = getattr(source_unit, "paragraph_starts", None)
+    if starts is not None:
+        cuts = sorted({0, *starts, len(source_unit.text)})
+        pieces = list(zip(cuts, cuts[1:]))
+    else:
+        pieces = [
+            (match.start(), match.end())
+            for match in re.finditer(r"\S(?:.*?)(?=\n\s*\n|\Z)", source_unit.text, re.DOTALL)
+        ]
+    for index, (start, end) in enumerate(pieces, start=1):
+        text = normalize_text(source_unit.text[start:end])
         if text:
-            units.append(
-                make_text_unit(
-                    source_unit.path,
-                    source_unit.source_type,
-                    "Paragraph",
-                    index,
-                    text,
-                    page=source_unit.page,
-                    char_start=source_unit.char_start + match.start(),
-                    char_end=source_unit.char_start + match.end(),
-                    headings={str(level): getattr(source_unit, f"h{level}") for level in range(1, 6)},
-                    title=source_unit.title,
-                    author=source_unit.author,
-                    document_id=source_unit.document_id,
-                    document_date=getattr(source_unit, "document_date", ""),
-                )
-            )
+            units.append(_derived_text_unit(source_unit, "Paragraph", index, start, end, text))
     return units
 
 
@@ -1051,7 +1100,21 @@ def build_document_unit(units):
     if not units:
         return None
     first = units[0]
-    text = " ".join(unit.text for unit in units if unit.text)
+    parts = [unit for unit in units if unit.text]
+    text = " ".join(unit.text for unit in parts)
+    reference_start = None
+    paragraph_starts = []
+    offset = 0
+    for index, unit in enumerate(parts):
+        if index:
+            offset += 1
+        paragraph_starts.append(offset)
+        if reference_start is None and unit.reference_start is not None:
+            reference_start = offset + unit.reference_start
+        for start in getattr(unit, "paragraph_starts", None) or []:
+            if start:
+                paragraph_starts.append(offset + start)
+        offset += len(unit.text)
     return make_text_unit(
         first.path,
         first.source_type,
@@ -1064,7 +1127,40 @@ def build_document_unit(units):
         author=result_document_author(first),
         document_id=first.document_id,
         document_date=getattr(first, "document_date", ""),
+        reference_start=reference_start,
+        paragraph_starts=sorted(set(paragraph_starts)),
     )
+
+
+PARAGRAPH_END_PATTERN = re.compile(r"[.!?。．！？:;：][\"'”’)\]）」』】]*$")
+
+
+def merge_pdf_block_parts(raw_parts):
+    """Merge PDF block fragments that continue a sentence (double-spaced layouts)."""
+    merged = []
+    for raw in raw_parts:
+        text = normalize_text(raw)
+        if not text:
+            continue
+        if merged and not PARAGRAPH_END_PATTERN.search(merged[-1]) and text[:1].islower():
+            merged[-1] = f"{merged[-1]} {text}"
+        else:
+            merged.append(text)
+    return merged
+
+
+def pdf_page_paragraph_starts(page, raw_text, text):
+    blocks = [block[4] for block in page.get_text("blocks") if block[6] == 0]
+    raw_parts = []
+    for block in blocks:
+        raw_parts.extend(re.split(r"\n\s*\n", block))
+    joined, starts = join_paragraphs(merge_pdf_block_parts(raw_parts))
+    if joined == text:
+        return starts
+    joined, starts = join_paragraphs(re.split(r"\n\s*\n", raw_text))
+    if joined == text:
+        return starts
+    return None
 
 
 def build_page_units_from_pdf(pdf_path):
@@ -1087,6 +1183,7 @@ def build_page_units_from_pdf(pdf_path):
                     char_start=char_start,
                     char_end=char_start + len(text),
                     reference_start=find_reference_start(raw_text, text),
+                    paragraph_starts=pdf_page_paragraph_starts(page, raw_text, text),
                 )
             )
             char_start += len(text) + 1
@@ -1189,9 +1286,12 @@ def build_heading_units(path, settings=None):
         body_start = match.end()
         body_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
         body_raw = text[body_start:body_end]
-        body = normalize_text(re.sub(r"<H[1-5]>.*?</H[1-5]>", " ", body_raw, flags=re.IGNORECASE | re.DOTALL))
+        body_plain = re.sub(r"<H[1-5]>.*?</H[1-5]>", " ", body_raw, flags=re.IGNORECASE | re.DOTALL)
+        body = normalize_text(body_plain)
         if not body or level not in body_levels:
             continue
+        joined, starts = join_paragraphs(re.split(r"\n\s*\n", body_plain))
+        paragraph_starts = starts if joined == body else None
         title = current_document_title or " / ".join(headings[key] for key in ("1", "2", "3", "4", "5") if headings[key])
         units.append(
             make_text_unit(
@@ -1207,6 +1307,7 @@ def build_heading_units(path, settings=None):
                 title=title,
                 document_id=current_document_id,
                 document_date=current_document_date,
+                paragraph_starts=paragraph_starts,
             )
         )
     return units
@@ -1301,10 +1402,10 @@ def term_frequencies(pages, limit, join_rules=None, excluded_words=None, pos_fil
 
 
 def frequency_rows(pages, limit, mode="Term frequency", pos_filter=None, excluded_words=None):
-    entries = vocabulary_entries(pages, pos_filter)
+    entries = vocabulary_entries(pages, pos_filter, merge_proper_nouns=(mode != "By POS"))
     if excluded_words:
         wordlist = normalize_wordlist(excluded_words)
-        excluded = {word.casefold() if is_ascii(word) else word for word in wordlist["words"]}
+        excluded = {normalize_text(word).casefold() for word in wordlist["words"]}
         regexes = compile_wordlist_regexes(wordlist)
         entries = [
             entry
@@ -1323,7 +1424,21 @@ def frequency_rows(pages, limit, mode="Term frequency", pos_filter=None, exclude
     return [(entry.lemma, entry.tf, entry.df) for entry in rows[:limit]]
 
 
-def vocabulary_entries(pages, pos_filter=None):
+def _vocabulary_key(record, merge_proper_nouns=False):
+    lemma = record["lemma"]
+    pos_kh = record["pos_kh"]
+    if merge_proper_nouns and pos_kh == "Proper noun" and not is_unspaced_script(lemma):
+        pos_kh = "Noun"
+    return (lemma.casefold(), pos_kh)
+
+
+def vocabulary_entries(pages, pos_filter=None, merge_proper_nouns=False):
+    """Group tokens by case-folded lemma and POS.
+
+    With ``merge_proper_nouns`` a capitalised "Proper noun" token counts with the
+    ordinary "Noun" tokens of the same word (taggers often label the capitalised
+    form of a word as a proper noun).  Japanese/CJK-like lemmas are never merged.
+    """
     grouped = {}
     unit_sets = defaultdict(set)
     document_sets = defaultdict(set)
@@ -1333,7 +1448,7 @@ def vocabulary_entries(pages, pos_filter=None):
         for record in unit_token_records(unit):
             if not record_matches_pos_filter(record, pos_filter):
                 continue
-            key = (record["lemma"], record["pos_kh"])
+            key = _vocabulary_key(record, merge_proper_nouns)
             entry = grouped.setdefault(
                 key,
                 {
@@ -1409,7 +1524,7 @@ def vocabulary_statistics(pages, pos_filter=None):
             if not record_matches_pos_filter(record, pos_filter):
                 continue
             analyzed_tokens += 1
-            key = (record["lemma"], record["pos_kh"])
+            key = (record["lemma"].casefold(), record["pos_kh"])
             tf[key] += 1
             df_sets[key].add(unit_id)
     return {
@@ -1473,6 +1588,23 @@ def sort_kwic_rows(rows, sort_key):
     return sorted(rows, key=key)
 
 
+def records_before(text, records, cut):
+    """Keep the leading token records whose surfaces start before offset ``cut`` in ``text``."""
+    kept = []
+    cursor = 0
+    for record in records:
+        surface = record["surface"]
+        pos = text.find(surface, cursor)
+        if pos == -1:
+            kept.append(record)
+            continue
+        if pos >= cut:
+            break
+        kept.append(record)
+        cursor = pos + len(surface)
+    return kept
+
+
 def token_kwic(
     pages,
     term,
@@ -1484,20 +1616,30 @@ def token_kwic(
     mode="Complete match",
     pos_filter=None,
     sort_key="document order",
+    exclude_references=False,
 ):
-    terms = {
-        value.casefold() if is_ascii(value) else value
-        for value in expand_variants(normalize_text(term), variant_dictionary or {})
-    }
+    variants = expand_variants(normalize_text(term), variant_dictionary or {})
+    # Regex queries are used verbatim: casefolding would turn \S into \s.
+    terms = variants if mode == "Regex" else {value.casefold() for value in variants}
     rows = []
     max_rows = None if limit is None else max(0, limit)
+    references_started_by_document = defaultdict(bool)
     for page in pages:
+        document_key = str(page.path.resolve())
+        already_started = references_started_by_document[document_key]
+        _text, references_started_by_document[document_key] = searchable_page_text(
+            page, already_started, exclude_references
+        )
+        if exclude_references and already_started:
+            continue
         records = unit_token_records(page)
+        if exclude_references and page.reference_start is not None:
+            records = records_before(page.text, records, page.reference_start)
         for index, record in enumerate(records):
             if not record_matches_pos_filter(record, pos_filter):
                 continue
             value = record_value(record, target)
-            comparable = value.casefold() if is_ascii(value) else value
+            comparable = value.casefold()
             if mode == "Complete match":
                 matched = comparable in terms
             else:
@@ -1510,21 +1652,35 @@ def token_kwic(
     return sliced, max_rows is not None and offset + max_rows < len(rows)
 
 
-def sentence_kwic(pages, term, regex=False, normalized=False, offset=0, limit=None, variant_dictionary=None):
+def sentence_kwic(
+    pages,
+    term,
+    regex=False,
+    normalized=False,
+    offset=0,
+    limit=None,
+    variant_dictionary=None,
+    exclude_references=False,
+):
     rows = []
     seen_matches = 0
     max_rows = None if limit is None else max(0, limit)
+    term = normalize_text(term)
     terms = expand_variants(term, variant_dictionary or {})
     patterns = []
     if regex:
-        patterns = [re.compile(term, re.IGNORECASE if is_ascii(term) else 0)]
+        patterns = [re.compile(term, re.IGNORECASE)]
     else:
         for value in terms:
-            flags = re.IGNORECASE if is_ascii(value) else 0
-            patterns.append(re.compile(re.escape(normalize_text(value) if normalized else value), flags))
+            patterns.append(re.compile(re.escape(normalize_text(value)), re.IGNORECASE))
 
+    references_started_by_document = defaultdict(bool)
     for page in pages:
-        for sentence in split_sentences(page.text):
+        document_key = str(page.path.resolve())
+        searchable_text, references_started_by_document[document_key] = searchable_page_text(
+            page, references_started_by_document[document_key], exclude_references
+        )
+        for sentence in split_sentences(searchable_text):
             searchable = normalize_text(sentence) if normalized else sentence
             if not any(pattern.search(searchable) for pattern in patterns):
                 continue
@@ -1559,7 +1715,7 @@ def sentence_kwic(pages, term, regex=False, normalized=False, offset=0, limit=No
 
 def term_collocates(pages, term, window=5, limit=100, variant_dictionary=None, pos_filter=None, excluded_words=None):
     target_terms = {
-        value.casefold() if is_ascii(value) else value
+        value.casefold()
         for value in expand_variants(normalize_text(term), variant_dictionary or {})
     }
     collocates = Counter()
@@ -1567,7 +1723,7 @@ def term_collocates(pages, term, window=5, limit=100, variant_dictionary=None, p
     for page in pages:
         tokens = page_tokens(page, excluded_words=excluded_words, pos_filter=pos_filter)
         for index, token in enumerate(tokens):
-            comparable = token.casefold() if is_ascii(token) else token
+            comparable = token.casefold()
             if comparable not in target_terms:
                 continue
             target_count += 1
@@ -1638,7 +1794,7 @@ def script_category(char):
         return "Katakana"
     if 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF:
         return "Kanji"
-    if char.isascii() and char.isalpha():
+    if char.isalpha() and unicodedata.name(char, "").startswith("LATIN"):
         return "Latin"
     if char.isdigit() or ("０" <= char <= "９"):
         return "Number"
@@ -1690,7 +1846,7 @@ def timeline_counts(pages, term=None):
     rows = []
     pattern = None
     if term:
-        pattern = re.compile(re.escape(term), re.IGNORECASE if is_ascii(term) else 0)
+        pattern = re.compile(re.escape(term), re.IGNORECASE)
     counts = Counter()
     for doc in grouped_documents(pages):
         year = document_year(doc)
@@ -1772,7 +1928,7 @@ def compound_candidates(
 def likely_compound_parts(left, right):
     if not left or not right:
         return False
-    if is_ascii(left) and is_ascii(right):
+    if not (is_unspaced_script(left) or is_unspaced_script(right)):
         return False
     if re.search(r"\s", left + right):
         return False
@@ -1782,7 +1938,9 @@ def likely_compound_parts(left, right):
 
 
 def join_compound_parts(left, right):
-    return f"{left} {right}" if is_ascii(left + right) else f"{left}{right}"
+    if is_unspaced_script(left) or is_unspaced_script(right):
+        return f"{left}{right}"
+    return f"{left} {right}"
 
 
 def page_token_windows(page, join_rules=None, excluded_words=None, unit="Sliding window", window_size=100, pos_filter=None):
@@ -2004,8 +2162,8 @@ def cooccurrence_network(
 
 def cooccurrence_edge_examples(pages, left, right, limit=25):
     examples = []
-    left_pattern = re.compile(re.escape(left), re.IGNORECASE if is_ascii(left) else 0)
-    right_pattern = re.compile(re.escape(right), re.IGNORECASE if is_ascii(right) else 0)
+    left_pattern = re.compile(re.escape(left), re.IGNORECASE)
+    right_pattern = re.compile(re.escape(right), re.IGNORECASE)
 
     for page in pages:
         text = page.text
@@ -2128,21 +2286,21 @@ def search_kwic(
         return [], False
 
     terms = expand_variants(term, variant_dictionary or {})
-    flags = re.IGNORECASE if is_ascii(term) else 0
+    flags = re.IGNORECASE
     if regex or match_mode == "regex":
         patterns = [re.compile(term, flags)]
     else:
         patterns = []
         for value in terms:
-            needle = normalize_text(value) if normalized else value
+            needle = normalize_text(value)
             escaped = re.escape(needle)
-            if match_mode == "complete match" and is_ascii(needle):
+            if match_mode == "complete match" and not is_unspaced_script(needle):
                 escaped = rf"\b{escaped}\b"
-            elif match_mode == "forward match" and is_ascii(needle):
+            elif match_mode == "forward match" and not is_unspaced_script(needle):
                 escaped = rf"\b{escaped}"
-            elif match_mode == "backward match" and is_ascii(needle):
+            elif match_mode == "backward match" and not is_unspaced_script(needle):
                 escaped = rf"{escaped}\b"
-            patterns.append(re.compile(escaped, re.IGNORECASE if is_ascii(value) else 0))
+            patterns.append(re.compile(escaped, re.IGNORECASE))
     rows = []
     seen_matches = 0
     has_more = False
@@ -2226,6 +2384,14 @@ def clean_bib_value(value):
     return normalize_text(value.replace("{", "").replace("}", ""))
 
 
+def clean_bib_path(value):
+    """Clean a BibTeX file path without deleting backslash-separated Windows components."""
+    value = normalize_text(value)
+    value = value.replace("$\\backslash$", "\\")
+    value = re.sub(r"\\([&_%#])", r"\1", value)
+    return normalize_text(value.replace("{", "").replace("}", ""))
+
+
 def read_bib_value(text, start):
     while start < len(text) and text[start].isspace():
         start += 1
@@ -2279,7 +2445,7 @@ def parse_bib_entry(raw_entry, source):
         name = field_match.group(1).casefold()
         value_start = index + field_match.end()
         value, value_end = read_bib_value(fields_text, value_start)
-        fields[name] = clean_bib_value(value)
+        fields[name] = clean_bib_path(value) if name in {"file", "pdf"} else clean_bib_value(value)
         index = value_end + 1
     title = fields.get("title", "")
     if not title:
@@ -2344,22 +2510,30 @@ def read_bibtex_path(path):
     return entries
 
 
+BIB_PATH_SEPARATOR_PATTERN = re.compile(r"(?<!\\)[:;|]|(?<=\.pdf)[,\s]+", re.IGNORECASE)
+
+
 def bib_filename_hints(entry):
-    hints = []
+    """Return normalized, casefolded PDF stems named by a BibTeX entry's file-like fields."""
+    hints = set()
     fields = entry.fields or {}
     for field in ("file", "pdf", "url", "eprint"):
         value = fields.get(field, "")
-        for part in re.split(r"[:;|,\s]+", value):
-            if part.casefold().endswith(".pdf"):
-                hints.append(Path(part).name.casefold())
-                hints.append(Path(part).stem.casefold())
+        for part in BIB_PATH_SEPARATOR_PATTERN.split(value):
+            part = part.strip()
+            if not part.casefold().endswith(".pdf"):
+                continue
+            name = re.split(r"[\\/]+", part)[-1]
+            if field == "url":
+                name = urllib.parse.unquote(name)
+            hint = normalize_text(name[: -len(".pdf")]).casefold()
+            if hint:
+                hints.add(hint)
     return hints
 
 
 def match_bib_entry_to_document(entry, pdf_path, compact_doc, compact_title=None):
-    pdf_name = pdf_path.name.casefold()
-    pdf_stem = pdf_path.stem.casefold()
-    if any(hint and (hint in pdf_name or hint in pdf_stem) for hint in bib_filename_hints(entry)):
+    if normalize_text(pdf_path.stem).casefold() in bib_filename_hints(entry):
         return 100
     compact_title = compact_title if compact_title is not None else compact_text(entry.title)
     if len(compact_title) < 4:
@@ -2538,6 +2712,7 @@ def init_project_db(conn):
             h5 TEXT NOT NULL DEFAULT '',
             text TEXT NOT NULL,
             reference_start INTEGER,
+            paragraph_starts TEXT,
             FOREIGN KEY(document_id) REFERENCES documents(document_id)
         );
         CREATE INDEX IF NOT EXISTS idx_text_units_document_id ON text_units(document_id);
@@ -2576,6 +2751,7 @@ def init_project_db(conn):
     ensure_column(conn, "indexed_pages", "source_type", "TEXT NOT NULL DEFAULT 'pdf'")
     ensure_column(conn, "documents", "document_date", "TEXT NOT NULL DEFAULT ''")
     ensure_column(conn, "text_units", "document_date", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(conn, "text_units", "paragraph_starts", "TEXT")
     migrate_documents_source_path_unique(conn)
 
 
@@ -2797,6 +2973,7 @@ def save_project_db(path, data):
                     page.h5,
                     page.text,
                     page.reference_start,
+                    json_dumps(page.paragraph_starts) if page.paragraph_starts is not None else None,
                 )
             )
             records = getattr(page, "_token_records", None)
@@ -2830,9 +3007,9 @@ def save_project_db(path, data):
             """
             INSERT OR REPLACE INTO text_units(
                 unit_id, document_id, source_path, source_name, source_type, document_title, document_author, document_date,
-                unit_type, unit_index, page, char_start, char_end, h1, h2, h3, h4, h5, text, reference_start
+                unit_type, unit_index, page, char_start, char_end, h1, h2, h3, h4, h5, text, reference_start, paragraph_starts
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             text_unit_rows,
         )
@@ -2883,7 +3060,7 @@ def load_project_db(path):
             conn.execute(
                 """
                 SELECT unit_id, document_id, source_path, source_name, source_type, document_title, document_author, document_date,
-                       unit_type, unit_index, page, char_start, char_end, h1, h2, h3, h4, h5, text, reference_start
+                       unit_type, unit_index, page, char_start, char_end, h1, h2, h3, h4, h5, text, reference_start, paragraph_starts
                 FROM text_units
                 ORDER BY source_path, unit_index
                 """
@@ -2901,7 +3078,7 @@ def load_project_db(path):
                 {
                     "surface": surface,
                     "lemma": lemma,
-                    "normalized": normalized,
+                    "normalized": normalized.casefold(),
                     "pos_raw": pos_raw,
                     "pos_kh": pos_kh,
                     "conj_type": conj_type,
@@ -2938,6 +3115,7 @@ def load_project_db(path):
             h5=h5,
             text=text,
             reference_start=reference_start,
+            paragraph_starts=json_loads(paragraph_starts_json) if paragraph_starts_json else None,
             tokens=[record["normalized"] for record in token_rows[unit_id]] if token_rows.get(unit_id) else None,
             token_pos=[(record["normalized"], record["pos_kh"]) for record in token_rows[unit_id]]
             if token_rows.get(unit_id)
@@ -2964,6 +3142,7 @@ def load_project_db(path):
             h5,
             text,
             reference_start,
+            paragraph_starts_json,
         ) in text_unit_rows
     ]
     raw_stored_engine = settings.get("tokenizer_engine", "fugashi")
@@ -3065,6 +3244,8 @@ class KWICApp(tk.Tk):
         self.geometry("1750x720")
 
         self.pdf_paths = []
+        self.missing_paths = []
+        self.project_generation = 0
         self.pages = []
         self.results = []
         self.tree_result_indexes = {}
@@ -3368,6 +3549,8 @@ class KWICApp(tk.Tk):
 
     def new_project(self):
         self.pdf_paths = []
+        self.missing_paths = []
+        self.project_generation += 1
         self.pages = []
         self.results = []
         self.project_path = None
@@ -3446,6 +3629,7 @@ class KWICApp(tk.Tk):
             messagebox.showerror("Open project failed", str(exc))
             return
 
+        self.project_generation += 1
         missing = []
         paths = []
         for raw_path in data.get("pdf_paths", []):
@@ -3456,6 +3640,7 @@ class KWICApp(tk.Tk):
                 missing.append(str(path))
 
         self.pdf_paths = []
+        self.missing_paths = [Path(raw_path) for raw_path in missing]
         self.pages = data.get("pages", [])
         self.results = []
         self.project_path = Path(project_file)
@@ -3568,9 +3753,10 @@ class KWICApp(tk.Tk):
             if self.project_path.suffix == "":
                 self.project_path = self.project_path.with_suffix(".kwicdb")
 
+        pdf_paths = list(dict.fromkeys([str(path.resolve()) for path in self.pdf_paths] + [str(path) for path in self.missing_paths]))
         data = {
             "version": 1,
-            "pdf_paths": [str(path.resolve()) for path in self.pdf_paths],
+            "pdf_paths": pdf_paths,
             "tokenizer_engine": self.tokenizer_engine_var.get(),
             "tokenizer_language": self.tokenizer_language_var.get(),
             "search_term": self.term_var.get(),
@@ -3677,6 +3863,7 @@ class KWICApp(tk.Tk):
             if resolved_key in existing:
                 continue
             self.pdf_paths.append(path)
+            self.missing_paths = [missing for missing in self.missing_paths if str(missing.resolve()).casefold() != resolved_key]
             existing.add(resolved_key)
             added += 1
 
@@ -3762,34 +3949,36 @@ class KWICApp(tk.Tk):
             return
         self.start_busy()
         self.status_var.set("Pre-processing text units...")
-        threading.Thread(target=self._preprocess_worker, daemon=True).start()
+        threading.Thread(target=self._preprocess_worker, args=(list(self.pages), self.project_generation), daemon=True).start()
 
-    def _preprocess_worker(self):
+    def _preprocess_worker(self, pages, generation):
         started = time.perf_counter()
-        LOGGER.info("Starting pre-processing text_units=%d", len(self.pages))
+        LOGGER.info("Starting pre-processing text_units=%d", len(pages))
         try:
             total_tokens = 0
-            for index, page in enumerate(self.pages, start=1):
+            for index, page in enumerate(pages, start=1):
                 records = tokenize_text_records(page.text)
                 page._token_records = records
                 page.token_pos = [(record["normalized"], record["pos_kh"]) for record in records]
                 page.tokens = [record["normalized"] for record in records]
                 total_tokens += len(records)
                 if index % 25 == 0:
-                    self.events.put(("status", f"Pre-processed {index}/{len(self.pages)} text units..."))
+                    self.events.put(("status", f"Pre-processed {index}/{len(pages)} text units..."))
             LOGGER.info(
                 "Finished pre-processing text_units=%d tokens=%d elapsed=%.3fs",
-                len(self.pages),
+                len(pages),
                 total_tokens,
                 time.perf_counter() - started,
             )
-            self.events.put(("preprocessed", total_tokens, None))
+            self.events.put(("preprocessed", total_tokens, None, generation))
         except Exception as exc:
             LOGGER.exception("Pre-processing failed after %.3fs", time.perf_counter() - started)
-            self.events.put(("preprocessed", 0, exc))
+            self.events.put(("preprocessed", 0, exc, generation))
 
     def clear_index(self):
         self.pdf_paths = []
+        self.missing_paths = []
+        self.project_generation += 1
         self.pages = []
         self.results = []
         self.results_page = 0
@@ -3810,24 +3999,28 @@ class KWICApp(tk.Tk):
         self.indexing = True
         self.start_busy()
         self.status_var.set("Indexing sources...")
-        thread = threading.Thread(target=self._index_worker, daemon=True)
+        thread = threading.Thread(
+            target=self._index_worker,
+            args=(list(self.pdf_paths), dict(self.txt_parse_settings), self.project_generation),
+            daemon=True,
+        )
         thread.start()
 
-    def _index_worker(self):
+    def _index_worker(self, pdf_paths, txt_parse_settings, generation):
         started = time.perf_counter()
         pages = []
         errors = []
 
-        worker_count = min(4, len(self.pdf_paths))
+        worker_count = min(4, len(pdf_paths))
         futures = {}
-        LOGGER.info("Starting indexing sources=%d process_workers=%d", len(self.pdf_paths), worker_count)
+        LOGGER.info("Starting indexing sources=%d process_workers=%d", len(pdf_paths), worker_count)
 
         try:
             with ProcessPoolExecutor(max_workers=worker_count) as executor:
-                for path in self.pdf_paths:
+                for path in pdf_paths:
                     LOGGER.debug("Submitting source for indexing path=%s", path)
                     if path.suffix.casefold() == ".txt":
-                        settings = self.txt_parse_settings.get(str(path.resolve()), DEFAULT_TXT_PARSE_SETTINGS)
+                        settings = txt_parse_settings.get(str(path.resolve()), DEFAULT_TXT_PARSE_SETTINGS)
                         future = executor.submit(extract_text_corpus_pages_job, str(path), settings)
                     else:
                         future = executor.submit(extract_pdf_pages_job, str(path))
@@ -3835,7 +4028,7 @@ class KWICApp(tk.Tk):
 
                 for index, future in enumerate(as_completed(futures), start=1):
                     path = futures[future]
-                    self.events.put(("status", f"Indexed {index}/{len(self.pdf_paths)}: {path.name}"))
+                    self.events.put(("status", f"Indexed {index}/{len(pdf_paths)}: {path.name}"))
                     try:
                         pdf_pages = future.result()
                         if not pdf_pages and path.suffix.casefold() == ".pdf":
@@ -3852,12 +4045,12 @@ class KWICApp(tk.Tk):
 
         LOGGER.info(
             "Finished indexing sources=%d text_units=%d errors=%d elapsed=%.3fs",
-            len(self.pdf_paths),
+            len(pdf_paths),
             len(pages),
             len(errors),
             time.perf_counter() - started,
         )
-        self.events.put(("indexed", pages, errors))
+        self.events.put(("indexed", pages, errors, generation))
 
     def run_search(self):
         if not self.pages:
@@ -3952,6 +4145,7 @@ class KWICApp(tk.Tk):
                     mode=token_mode if kwargs["kwic_match_mode"] != "literal" else "Complete match",
                     pos_filter=kwargs["kwic_pos_filter"],
                     sort_key=kwargs["kwic_sort"],
+                    exclude_references=kwargs["exclude_references"],
                 )
             elif kwargs["context_mode"] == "Sentence":
                 rows, has_more = sentence_kwic(
@@ -3962,6 +4156,7 @@ class KWICApp(tk.Tk):
                     offset=kwargs["offset"],
                     limit=kwargs["limit"],
                     variant_dictionary=kwargs["variant_dictionary"],
+                    exclude_references=kwargs["exclude_references"],
                 )
                 rows = sort_kwic_rows(rows, kwargs["kwic_sort"])
             else:
@@ -4062,16 +4257,20 @@ class KWICApp(tk.Tk):
             return
         self.start_busy()
         self.status_var.set("Loading BibTeX...")
-        thread = threading.Thread(target=self._bibtex_worker, args=(Path(bibtex_path),), daemon=True)
+        thread = threading.Thread(
+            target=self._bibtex_worker,
+            args=(Path(bibtex_path), list(self.pages), self.project_generation),
+            daemon=True,
+        )
         thread.start()
 
-    def _bibtex_worker(self, path):
+    def _bibtex_worker(self, path, pages, generation):
         try:
             entries = read_bibtex_path(path)
-            matches = match_bib_titles_to_pages(self.pages, entries) if self.pages else {}
-            self.events.put(("bibtex_done", path, entries, matches, None))
+            matches = match_bib_titles_to_pages(pages, entries) if pages else {}
+            self.events.put(("bibtex_done", path, entries, matches, None, generation))
         except Exception as exc:
-            self.events.put(("bibtex_done", path, [], {}, exc))
+            self.events.put(("bibtex_done", path, [], {}, exc, generation))
 
     def load_bibtex_from_path(self, path, show_errors=True):
         try:
@@ -4159,6 +4358,12 @@ class KWICApp(tk.Tk):
             self.bib_matches = {}
             return
         self.bib_matches = match_bib_titles_to_pages(self.pages, self.bib_entries)
+        self._assign_bib_matches()
+        if self.bib_entries:
+            self.bib_status_var.set(f"{len(self.bib_matches)} PDFs matched to BibTeX titles")
+        self.refresh_source_view()
+
+    def _assign_bib_matches(self):
         for page in self.pages:
             if page.source_type == "txt":
                 continue
@@ -4166,9 +4371,6 @@ class KWICApp(tk.Tk):
             page.title = entry.title if entry else ""
             page.author = entry.author if entry else ""
             page.pdf = entry.title if entry else page.path.name
-        if self.bib_entries:
-            self.bib_status_var.set(f"{len(self.bib_matches)} PDFs matched to BibTeX titles")
-        self.refresh_source_view()
 
     def set_document_metadata(self, pdf_path, title, author):
         raw_key = str(pdf_path)
@@ -4195,9 +4397,16 @@ class KWICApp(tk.Tk):
             self.status_var.set(f"Saved metadata for {raw_key}; it will apply after indexing.")
         return updated
 
+    def _metadata_override_for(self, document_id, path):
+        for key in (document_id, legacy_document_id(document_id), str(Path(path).resolve())):
+            metadata = self.metadata_overrides.get(key)
+            if metadata:
+                return metadata
+        return {}
+
     def apply_metadata_overrides(self):
         for page in self.pages:
-            metadata = self.metadata_overrides.get(getattr(page, "document_id", "")) or self.metadata_overrides.get(str(page.path.resolve()))
+            metadata = self._metadata_override_for(getattr(page, "document_id", ""), page.path)
             if not metadata:
                 continue
             page.title = metadata.get("title", "")
@@ -4217,7 +4426,7 @@ class KWICApp(tk.Tk):
             key = document_id
             seen_documents.add(key)
             seen_source_paths.add(str(first_page.path.resolve()))
-            metadata = self.metadata_overrides.get(key, {})
+            metadata = self._metadata_override_for(document_id, first_page.path)
             body = normalize_text(" ".join(page.text for page in sorted(doc_pages, key=lambda item: getattr(item, "unit_index", item.page or 0))))
             rows.append(
                 {
@@ -4239,7 +4448,7 @@ class KWICApp(tk.Tk):
                 continue
             doc_pages = []
             first_page = doc_pages[0] if doc_pages else None
-            metadata = self.metadata_overrides.get(key, {})
+            metadata = self._metadata_override_for(key, path)
             source_type = first_page.source_type if first_page else path.suffix.casefold().lstrip(".")
             rows.append(
                 {
@@ -4806,7 +5015,14 @@ class KWICApp(tk.Tk):
                 if event[0] == "status":
                     self.status_var.set(event[1])
                 elif event[0] == "indexed":
-                    self.pages = event[1]
+                    if event[3] != self.project_generation:
+                        self.indexing = False
+                        self.stop_busy()
+                        self.status_var.set("Discarded indexing results from the previous project.")
+                        continue
+                    missing_keys = {str(missing.resolve()).casefold() for missing in self.missing_paths}
+                    kept_pages = [page for page in self.pages if str(page.path.resolve()).casefold() in missing_keys]
+                    self.pages = event[1] + kept_pages
                     self.apply_bib_matches()
                     self.apply_metadata_overrides()
                     errors = event[2]
@@ -4878,6 +5094,8 @@ class KWICApp(tk.Tk):
                 elif event[0] == "preprocessed":
                     total_tokens, error = event[1], event[2]
                     self.stop_busy()
+                    if event[3] != self.project_generation:
+                        continue
                     if error:
                         messagebox.showerror("Pre-processing failed", str(error))
                         self.status_var.set("Pre-processing failed.")
@@ -4891,6 +5109,8 @@ class KWICApp(tk.Tk):
                 elif event[0] == "bibtex_done":
                     path, entries, matches, error = event[1], event[2], event[3], event[4]
                     self.stop_busy()
+                    if event[5] != self.project_generation:
+                        continue
                     if error:
                         messagebox.showerror("Load BibTeX failed", str(error))
                         self.status_var.set("BibTeX load failed.")
@@ -4898,11 +5118,8 @@ class KWICApp(tk.Tk):
                     self.bibtex_path = path
                     self.bib_entries = entries
                     self.bib_matches = matches
-                    for page in self.pages:
-                        entry = self.bib_matches.get(str(page.path.resolve()))
-                        page.title = entry.title if entry else ""
-                        page.author = entry.author if entry else ""
-                        page.pdf = entry.title if entry else page.path.name
+                    self._assign_bib_matches()
+                    self.apply_metadata_overrides()
                     self.bib_status_var.set(f"{len(entries)} BibTeX entries; {len(matches)} PDFs matched")
                     self.status_var.set("BibTeX loaded.")
         except queue.Empty:
@@ -5303,7 +5520,7 @@ class AnalysisDashboardWindow(tk.Toplevel):
     def kwic_heatmap_data(self):
         if not self.term:
             return []
-        pattern = re.compile(re.escape(self.term), re.IGNORECASE if is_ascii(self.term) else 0)
+        pattern = re.compile(re.escape(self.term), re.IGNORECASE)
         rows = []
         for doc in grouped_documents(self.pages):
             text = doc["text"]
@@ -7065,7 +7282,7 @@ class CooccurrenceWindow(tk.Toplevel):
 
     def show_node_examples(self, term):
         examples = []
-        pattern = re.compile(re.escape(term), re.IGNORECASE if is_ascii(term) else 0)
+        pattern = re.compile(re.escape(term), re.IGNORECASE)
         for page in self.pages:
             match = pattern.search(page.text)
             if not match:
@@ -7463,7 +7680,7 @@ class PDFPageViewer(tk.Toplevel):
         if keyword:
             start = "1.0"
             while True:
-                pos = self.text.search(keyword, start, tk.END, nocase=is_ascii(keyword))
+                pos = self.text.search(keyword, start, tk.END, nocase=True)
                 if not pos:
                     break
                 end = f"{pos}+{len(keyword)}c"

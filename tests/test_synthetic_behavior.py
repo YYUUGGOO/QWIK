@@ -317,7 +317,7 @@ def test_codebook_and_bibtex_parsing(tmp_path):
     assert entries[0].title == "A Study of Okinawa"
     assert entries[0].author == "Doe, Jane"
     assert entries[0].year == "2024"
-    assert gui.bib_filename_hints(entries[0]) == ["demo.pdf", "demo"]
+    assert gui.bib_filename_hints(entries[0]) == {"demo"}
 
 
 def test_project_database_round_trip(tmp_path):

@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 import unicodedata
+import warnings
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -73,8 +74,7 @@ def normalize_text(text: str) -> str:
 
 
 def normalize_token(lemma: str) -> str:
-    value = normalize_text(lemma)
-    return value.casefold() if is_ascii(value) else value
+    return normalize_text(lemma).casefold()
 
 
 def is_ascii(text: str) -> bool:
@@ -397,12 +397,52 @@ def _is_punctuation(value: str) -> bool:
     return bool(value) and all(unicodedata.category(character).startswith("P") for character in value)
 
 
+_HAN_RUN = re.compile(r"[\u3400-\u9fff\u3005-\u3007\uf900-\ufaff\U00020000-\U0003ffff]+")
+_PRETOKEN_PIECE = re.compile(
+    r"[\u3400-\u9fff\u3005-\u3007\uf900-\ufaff\U00020000-\U0003ffff]+|\w+|[^\w\s]",
+    flags=re.UNICODE,
+)
+_CHINESE_SEGMENTER: Any = None
+_CHINESE_SEGMENTER_LOCK = threading.Lock()
+
+
+def _chinese_segmenter() -> Any:
+    """Return a lazily created, cached jieba tokenizer for Chinese text."""
+    global _CHINESE_SEGMENTER
+    with _CHINESE_SEGMENTER_LOCK:
+        if _CHINESE_SEGMENTER is None:
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", SyntaxWarning)
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    import jieba
+
+                jieba.setLogLevel(logging.WARNING)
+                _CHINESE_SEGMENTER = jieba.Tokenizer()
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Chinese word segmentation requires jieba. Install it with: uv sync"
+                ) from exc
+        return _CHINESE_SEGMENTER
+
+
 def _pretokenize_text(value: str, language: str) -> str:
-    """Provide whitespace tokenization for Stanford's UD model variants."""
-    if language == "zh":
-        pieces = re.findall(r"[\u3400-\u9fff]|[A-Za-z0-9_]+|[^\w\s]", str(value), flags=re.UNICODE)
-    else:
+    """Provide whitespace tokenization for Stanford's UD model variants.
+
+    For Chinese, Han runs are split into words with jieba (the tagger model
+    expects word-segmented input); other word characters and punctuation are
+    kept as separate pieces so accented Latin words stay whole.
+    """
+    if language != "zh":
         pieces = re.findall(r"\w+|[^\w\s]", str(value), flags=re.UNICODE)
+        return " ".join(pieces)
+    segmenter = _chinese_segmenter()
+    pieces: list[str] = []
+    for piece in _PRETOKEN_PIECE.findall(str(value)):
+        if _HAN_RUN.fullmatch(piece):
+            pieces.extend(word for word in segmenter.cut(piece) if word.strip())
+        elif piece.strip():
+            pieces.append(piece)
     return " ".join(pieces)
 
 

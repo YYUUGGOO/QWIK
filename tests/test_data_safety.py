@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import kwic_pdf_gui as gui
+from qwik_patch import patch_global
 from kwic_pdf_gui import BibEntry, KWICApp
 
 NUMERIC_VARS = {
@@ -118,7 +119,7 @@ class StubApp:
 
 
 for _name in BOUND_METHODS:
-    setattr(StubApp, _name, KWICApp.__dict__[_name])
+    setattr(StubApp, _name, getattr(KWICApp, _name))
 
 
 def make_page(path, text, source_type="pdf", title=""):
@@ -129,8 +130,8 @@ def use_dialogs(monkeypatch, project_file=None):
     dialogs = MagicMock()
     files = MagicMock()
     files.askopenfilename.return_value = str(project_file or "")
-    monkeypatch.setattr(gui, "messagebox", dialogs)
-    monkeypatch.setattr(gui, "filedialog", files)
+    patch_global(monkeypatch, "messagebox", dialogs)
+    patch_global(monkeypatch, "filedialog", files)
     return dialogs
 
 

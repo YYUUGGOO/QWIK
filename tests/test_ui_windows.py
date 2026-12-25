@@ -17,6 +17,7 @@ import tkinter as tk
 from tkinter import ttk
 
 import kwic_pdf_gui as g
+from tkinter import messagebox as tk_messagebox
 from qwik import theme as qtheme
 
 SIZES = ((1024, 640), (1280, 820))
@@ -41,7 +42,7 @@ def _window_classes():
     return {
         name: obj
         for name, obj in vars(g).items()
-        if isinstance(obj, type) and issubclass(obj, tk.Toplevel) and obj.__module__ == g.__name__
+        if isinstance(obj, type) and issubclass(obj, tk.Toplevel) and obj.__module__.startswith(("kwic_pdf_gui", "qwik.ui."))
     }
 
 
@@ -57,8 +58,8 @@ def app(monkeypatch, request):
     """The app with the usable screen patched to request.param (default 1280x820); param "real" keeps the real screen."""
     tk_mod = pytest.importorskip("tkinter")
     for name in ("showinfo", "showwarning", "showerror"):
-        monkeypatch.setattr(g.messagebox, name, lambda *a, **k: None)
-    monkeypatch.setattr(g.messagebox, "askyesno", lambda *a, **k: False)
+        monkeypatch.setattr(tk_messagebox, name, lambda *a, **k: None)
+    monkeypatch.setattr(tk_messagebox, "askyesno", lambda *a, **k: False)
     param = getattr(request, "param", SIZES[1])
     if param != "real":
         monkeypatch.setattr(qtheme, "screen_size", lambda _win, _size=param: _size)

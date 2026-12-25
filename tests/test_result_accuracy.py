@@ -7,6 +7,7 @@ from pathlib import Path
 import fitz
 
 import kwic_pdf_gui as gui
+from qwik_patch import patch_global
 from kwic_pdf_gui import KWICApp
 from qwik.tokenization import _pretokenize_text
 
@@ -327,8 +328,8 @@ def test_perform_search_passes_exclude_references_to_token_and_sentence_context(
             return [], False
         return fake
 
-    monkeypatch.setattr(gui, "token_kwic", spy("token"))
-    monkeypatch.setattr(gui, "sentence_kwic", spy("sentence"))
+    patch_global(monkeypatch, "token_kwic", spy("token"))
+    patch_global(monkeypatch, "sentence_kwic", spy("sentence"))
     stub = types.SimpleNamespace(pages=[make_page(tmp_path / "a.pdf", "Alpha", reference=False)])
     base = {
         "term": "alpha",
@@ -368,7 +369,7 @@ def test_double_spaced_pdf_blocks_merge_only_when_sentence_continues():
 
 
 def test_fugashi_records_fold_non_ascii_normalized_forms(monkeypatch):
-    monkeypatch.setattr(gui, "TOKENIZER_ENGINE", "fugashi")
+    patch_global(monkeypatch, "TOKENIZER_ENGINE", "fugashi")
     records = gui.tokenize_text_records("École école")
     assert records, "the real fugashi tagger should return tokens"
     assert any(record["surface"] == "École" for record in records)

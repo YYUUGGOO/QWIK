@@ -6,14 +6,15 @@ from __future__ import annotations
 import pytest
 
 import kwic_pdf_gui as g
+from qwik_patch import patch_global
 
 
 @pytest.fixture()
 def fresh_app(monkeypatch):
     tk = pytest.importorskip("tkinter")
     # module defaults, as on a cold start
-    monkeypatch.setattr(g, "TOKENIZER_ENGINE", "fugashi")
-    monkeypatch.setattr(g, "TOKENIZER_LANGUAGE", "ja")
+    patch_global(monkeypatch, "TOKENIZER_ENGINE", "fugashi")
+    patch_global(monkeypatch, "TOKENIZER_LANGUAGE", "ja")
     try:
         app = g.KWICApp()
     except tk.TclError:  # pragma: no cover - no display
@@ -26,8 +27,8 @@ def fresh_app(monkeypatch):
 def test_a_fresh_app_has_matching_globals_and_japanese_rules(monkeypatch):
     tk = pytest.importorskip("tkinter")
     # the bug state: engine fugashi but language still "en" before the app syncs its UI
-    monkeypatch.setattr(g, "TOKENIZER_ENGINE", "fugashi")
-    monkeypatch.setattr(g, "TOKENIZER_LANGUAGE", "en")
+    patch_global(monkeypatch, "TOKENIZER_ENGINE", "fugashi")
+    patch_global(monkeypatch, "TOKENIZER_LANGUAGE", "en")
     try:
         app = g.KWICApp()
     except tk.TclError:  # pragma: no cover - no display
@@ -54,13 +55,13 @@ def test_kh_settings_offer_japanese_pos_names_in_a_fresh_app(fresh_app):
 
 
 def test_rules_are_japanese_for_fugashi_and_only_for_stanford_japanese(monkeypatch):
-    monkeypatch.setattr(g, "TOKENIZER_ENGINE", "fugashi")
-    monkeypatch.setattr(g, "TOKENIZER_LANGUAGE", "en")
+    patch_global(monkeypatch, "TOKENIZER_ENGINE", "fugashi")
+    patch_global(monkeypatch, "TOKENIZER_LANGUAGE", "en")
     assert g._rules_japanese() is True
-    monkeypatch.setattr(g, "TOKENIZER_ENGINE", "stanford")
-    monkeypatch.setattr(g, "TOKENIZER_LANGUAGE", "en")
+    patch_global(monkeypatch, "TOKENIZER_ENGINE", "stanford")
+    patch_global(monkeypatch, "TOKENIZER_LANGUAGE", "en")
     assert g._rules_japanese() is False
-    monkeypatch.setattr(g, "TOKENIZER_LANGUAGE", "ja")
+    patch_global(monkeypatch, "TOKENIZER_LANGUAGE", "ja")
     assert g._rules_japanese() is True
 
 

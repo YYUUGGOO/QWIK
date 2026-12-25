@@ -7,14 +7,15 @@ from __future__ import annotations
 import pytest
 
 import kwic_pdf_gui as g
+from tkinter import messagebox as tk_messagebox
 
 
 @pytest.fixture()
 def dialog(monkeypatch):
     tk = pytest.importorskip("tkinter")
     shown = []
-    monkeypatch.setattr(g.messagebox, "showerror", lambda *a, **k: shown.append(a))
-    monkeypatch.setattr(g.messagebox, "showwarning", lambda *a, **k: shown.append(a))
+    monkeypatch.setattr(tk_messagebox, "showerror", lambda *a, **k: shown.append(a))
+    monkeypatch.setattr(tk_messagebox, "showwarning", lambda *a, **k: shown.append(a))
     jobs = []
     monkeypatch.setattr(g.KHNetworkSettingsWindow, "_start_background",
                         lambda self, job, done: jobs.append((job, done)))

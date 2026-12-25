@@ -8,6 +8,7 @@ import threading
 import pytest
 
 import kwic_pdf_gui as g
+from qwik_patch import patch_global
 
 TEXTS = [
     "沖縄県立図書館で本を読んだ。子犬が寝て、小鳥が歌う。",
@@ -21,7 +22,7 @@ TEXTS = [
 def real_tagger(monkeypatch):
     pytest.importorskip("fugashi")
     pytest.importorskip("ipadic")
-    monkeypatch.setattr(g, "FUGASHI_TAGGER", None)
+    patch_global(monkeypatch, "FUGASHI_TAGGER", None)
     if g.get_fugashi_tagger() is None:
         pytest.skip("fugashi/IPADIC unavailable")
 
@@ -66,10 +67,10 @@ def test_parallel_tokenising_equals_the_serial_result(real_tagger):
 
 
 def test_unavailable_and_patched_taggers_behave_as_before(monkeypatch):
-    monkeypatch.setattr(g, "FUGASHI_TAGGER", False)
+    patch_global(monkeypatch, "FUGASHI_TAGGER", False)
     assert g.get_fugashi_tagger() is None
     sentinel = object()
-    monkeypatch.setattr(g, "FUGASHI_TAGGER", sentinel)
+    patch_global(monkeypatch, "FUGASHI_TAGGER", sentinel)
     assert g.get_fugashi_tagger() is sentinel
 
 

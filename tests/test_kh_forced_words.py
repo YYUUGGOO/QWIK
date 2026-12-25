@@ -6,12 +6,13 @@ from __future__ import annotations
 import pytest
 
 import kwic_pdf_gui as g
+from qwik_patch import patch_global
 
 
 @pytest.fixture
 def japanese(monkeypatch):
-    monkeypatch.setattr(g, "TOKENIZER_ENGINE", "fugashi")
-    monkeypatch.setattr(g, "TOKENIZER_LANGUAGE", "ja")
+    patch_global(monkeypatch, "TOKENIZER_ENGINE", "fugashi")
+    patch_global(monkeypatch, "TOKENIZER_LANGUAGE", "ja")
 
 
 def test_a_rule_whose_joined_text_is_its_parts_is_a_forced_word(japanese):
@@ -21,8 +22,8 @@ def test_a_rule_whose_joined_text_is_its_parts_is_a_forced_word(japanese):
 
 
 def test_english_rules_keep_the_old_join(monkeypatch):
-    monkeypatch.setattr(g, "TOKENIZER_ENGINE", "stanford")
-    monkeypatch.setattr(g, "TOKENIZER_LANGUAGE", "en")
+    patch_global(monkeypatch, "TOKENIZER_ENGINE", "stanford")
+    patch_global(monkeypatch, "TOKENIZER_LANGUAGE", "en")
     assert not g._kh_is_forced_rule((("new", "york"), "newyork"))
 
 
@@ -34,7 +35,7 @@ def test_forced_words_are_longest_first_and_nfkc_normalised(japanese):
 
 
 def test_a_longer_forced_word_is_found_inside_a_longer_text(japanese, monkeypatch):
-    monkeypatch.setattr(g, "tokenize_text_records", lambda text: [
+    patch_global(monkeypatch, "tokenize_text_records", lambda text: [
         {"surface": part, "normalized": part, "lemma": part, "pos_raw": "名詞,一般"} for part in [text]
     ])
     records = g._kh_tokenise_forced("沖縄県立図書館と沖縄県", ["沖縄県"])

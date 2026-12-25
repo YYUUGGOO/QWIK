@@ -13,9 +13,14 @@ import queue
 from collections import Counter
 from pathlib import Path
 
+try:
+    import networkx
+except ImportError:  # pragma: no cover - the optional dependency is missing
+    networkx = None
 import pytest
 
 import kwic_pdf_gui as gui
+from qwik_patch import patch_global
 from kwic_pdf_gui import KWICApp
 from qwik import tokenization
 from qwik.tokenization import StanfordPOSTagger
@@ -493,7 +498,7 @@ def test_centrality_mode_colours_nodes_without_note():
 
 def test_community_fallback_without_networkx_records_note(monkeypatch, caplog):
     nodes, edges, weights = _two_clusters()
-    monkeypatch.setattr(gui, "nx", None)
+    patch_global(monkeypatch, "nx", None)
     window = _fake_window("Modularity communities", edges, weights)
     with caplog.at_level("WARNING"):
         colors = window.node_colors(nodes, edges)
@@ -504,7 +509,7 @@ def test_community_fallback_without_networkx_records_note(monkeypatch, caplog):
 
 def test_centrality_without_networkx_records_note(monkeypatch):
     nodes, edges, weights = _two_clusters()
-    monkeypatch.setattr(gui, "nx", None)
+    patch_global(monkeypatch, "nx", None)
     window = _fake_window("Betweenness centrality", edges, weights)
     colors = window.node_colors(nodes, edges)
     assert "networkx is not installed" in window._network_note
@@ -513,13 +518,13 @@ def test_centrality_without_networkx_records_note(monkeypatch):
 
 def test_networkx_failure_in_community_detection_records_note(monkeypatch):
     nodes, edges, weights = _two_clusters()
-    if gui.nx is None:
+    if networkx is None:
         pytest.skip("networkx is not installed")
 
     def boom(*_args, **_kwargs):
         raise RuntimeError("simulated failure")
 
-    monkeypatch.setattr(gui.nx.algorithms.community, "greedy_modularity_communities", boom)
+    monkeypatch.setattr(networkx.algorithms.community, "greedy_modularity_communities", boom)
     window = _fake_window("Modularity communities", edges, weights)
     colors = window.node_colors(nodes, edges)
     assert "community detection failed" in window._network_note
@@ -529,7 +534,7 @@ def test_networkx_failure_in_community_detection_records_note(monkeypatch):
 
 def test_layout_without_networkx_records_note(monkeypatch):
     nodes, edges, weights = _two_clusters()
-    monkeypatch.setattr(gui, "nx", None)
+    patch_global(monkeypatch, "nx", None)
     window = _fake_window("None", edges, weights)
     positions = window.layout_positions(nodes, edges, 800, 600)
     assert set(positions) == set(nodes)
@@ -840,7 +845,7 @@ def test_empty_stanford_reply_raises_runtime_error():
 def test_index_worker_reports_only_non_utf8_txt_files(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
-    monkeypatch.setattr(gui, "ProcessPoolExecutor", ThreadPoolExecutor)
+    patch_global(monkeypatch, "ProcessPoolExecutor", ThreadPoolExecutor)
     shift_jis = tmp_path / "sj.txt"
     shift_jis.write_bytes("<H1>2020</H1>\n<H2>題名</H2>\n琉球の歴史について話します。\n".encode("cp932"))
     utf8 = tmp_path / "u8.txt"

@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import kwic_pdf_gui as gui
+from qwik_patch import patch_global
 from kwic_pdf_gui import KWICApp
 from qwik import coding as qc
 from qwik.coding import CodingRuleError, CodingUnit, compile_codebook, parse_codebook_file
@@ -218,7 +219,7 @@ for _name in (
     "show_code_frequency",
     "run_code_search",
 ):
-    setattr(StubApp, _name, KWICApp.__dict__[_name])
+    setattr(StubApp, _name, getattr(KWICApp, _name))
 
 
 def code_kwargs(code_name, **overrides):
@@ -243,9 +244,10 @@ def code_kwargs(code_name, **overrides):
 @pytest.fixture
 def dialogs(monkeypatch):
     mock = MagicMock()
-    monkeypatch.setattr(gui, "messagebox", mock)
-    monkeypatch.setattr(gui, "filedialog", MagicMock())
-    monkeypatch.setattr(gui, "CodeFrequencyWindow", MagicMock())
+    mock.filedialog = MagicMock()  # the file dialog module the app sees; tests set its answers
+    patch_global(monkeypatch, "messagebox", mock)
+    patch_global(monkeypatch, "filedialog", mock.filedialog)
+    patch_global(monkeypatch, "CodeFrequencyWindow", MagicMock())
     return mock
 
 
@@ -784,7 +786,7 @@ def test_code_frequency_window_csv_and_rows(tmp_path, dialogs, monkeypatch):
         _document_counts=lambda document: table.document_units.get(document, {}),
     )
     written = []
-    monkeypatch.setattr(gui.filedialog, "asksaveasfilename", MagicMock(return_value=str(tmp_path / "out.csv")), raising=False)
+    monkeypatch.setattr(dialogs.filedialog, "asksaveasfilename", MagicMock(return_value=str(tmp_path / "out.csv")), raising=False)
     RealCodeFrequencyWindow.export_totals_csv(window)
     text = (tmp_path / "out.csv").read_text(encoding="utf-8")
     assert text.splitlines()[0] == "code,units,percent"
@@ -911,8 +913,8 @@ def test_project_round_trip_keeps_the_format_and_old_projects_load_as_list(tmp_p
     app.codes = {"F": ["友人 or 友達"]}
     app.codebook_format = "rules"
     app.code_var = FakeVar("F")
-    monkeypatch.setattr(gui.filedialog, "asksaveasfilename", MagicMock(return_value=str(database)), raising=False)
-    monkeypatch.setattr(gui.filedialog, "askopenfilename", MagicMock(return_value=str(database)))
+    monkeypatch.setattr(dialogs.filedialog, "asksaveasfilename", MagicMock(return_value=str(database)), raising=False)
+    monkeypatch.setattr(dialogs.filedialog, "askopenfilename", MagicMock(return_value=str(database)))
     app.project_path = None
     gui.save_project_db(database, {"codes": app.codes, "codebook_format": "rules", "selected_code": "F"})
     data = gui.load_project_db(database)
@@ -929,7 +931,7 @@ def test_project_round_trip_keeps_the_format_and_old_projects_load_as_list(tmp_p
 def test_open_project_warns_for_old_project_with_rule_notation(tmp_path, dialogs, monkeypatch):
     database = tmp_path / "old_rules.qwik"
     gui.save_project_db(database, {"codes": {"F": ["友人 or 友達"]}})
-    monkeypatch.setattr(gui.filedialog, "askopenfilename", MagicMock(return_value=str(database)))
+    monkeypatch.setattr(dialogs.filedialog, "askopenfilename", MagicMock(return_value=str(database)))
     app = StubApp()
     app.code_var = FakeVar("")
     app.open_project()
@@ -940,7 +942,7 @@ def test_open_project_warns_for_old_project_with_rule_notation(tmp_path, dialogs
 def test_open_project_restores_rules_format(tmp_path, dialogs, monkeypatch):
     database = tmp_path / "rules.qwik"
     gui.save_project_db(database, {"codes": {"F": ["友人 or 友達"]}, "codebook_format": "rules", "selected_code": "F"})
-    monkeypatch.setattr(gui.filedialog, "askopenfilename", MagicMock(return_value=str(database)))
+    monkeypatch.setattr(dialogs.filedialog, "askopenfilename", MagicMock(return_value=str(database)))
     app = StubApp()
     app.code_var = FakeVar("")
     app.open_project()
@@ -1188,13 +1190,13 @@ def test_run_code_search_stops_before_searching_when_the_tokenizer_is_missing(tm
     app.codebook_format = "rules"
     app.code_var = FakeVar("F")
     app.start_search_thread = MagicMock()
-    monkeypatch.setattr(gui, "require_tokenizer", MagicMock(side_effect=RuntimeError("no tagger")))
+    patch_global(monkeypatch, "require_tokenizer", MagicMock(side_effect=RuntimeError("no tagger")))
     KWICApp.run_code_search(app)
     app.start_search_thread.assert_not_called()
 
 
 def test_word_list_code_frequency_in_background_needs_no_tokenizer(tmp_path, dialogs, monkeypatch):
-    monkeypatch.setattr(gui, "require_tokenizer", MagicMock(side_effect=RuntimeError("unused")))
+    patch_global(monkeypatch, "require_tokenizer", MagicMock(side_effect=RuntimeError("unused")))
     page = make_page(tmp_path / "wl.pdf", "沖縄の海。")
     app = StubApp(pages=[page])
     app.project_generation = 1
@@ -1275,7 +1277,7 @@ def test_word_list_codebook_with_and_and_comma_loads_as_a_word_list(tmp_path, di
 def test_shift_jis_without_kana_is_read_as_shift_jis_outside_chinese(tmp_path, dialogs, monkeypatch):
     path = tmp_path / "kanji_only.txt"
     path.write_bytes("*政治\n選挙 | 政党\n".encode("cp932"))
-    monkeypatch.setattr(gui, "TOKENIZER_LANGUAGE", "ja")
+    patch_global(monkeypatch, "TOKENIZER_LANGUAGE", "ja")
     app = StubApp()
     app.code_var = FakeVar("")
     app.load_codes_from_path(path)
@@ -1288,8 +1290,8 @@ def test_shift_jis_without_kana_is_read_as_shift_jis_outside_chinese(tmp_path, d
 def test_shift_jis_fallback_is_not_used_for_chinese_tokenizer(tmp_path, dialogs, monkeypatch):
     path = tmp_path / "kanji_only_zh.txt"
     path.write_bytes("*政治\n選挙 | 政党\n".encode("cp932"))
-    monkeypatch.setattr(gui, "TOKENIZER_ENGINE", "stanford")
-    monkeypatch.setattr(gui, "TOKENIZER_LANGUAGE", "zh")
+    patch_global(monkeypatch, "TOKENIZER_ENGINE", "stanford")
+    patch_global(monkeypatch, "TOKENIZER_LANGUAGE", "zh")
     app = StubApp()
     app.code_var = FakeVar("")
     app.load_codes_from_path(path)

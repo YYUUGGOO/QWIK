@@ -9,9 +9,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import tkinter as tk
+from tkinter import ttk
+
 import pytest
 
 import kwic_pdf_gui as g
+from tkinter import messagebox as tk_messagebox
 from qwik import theme as qtheme
 
 SIZES = ((1024, 640), (1280, 820))
@@ -29,7 +33,7 @@ def app(monkeypatch):
     tk = pytest.importorskip("tkinter")
     shown = []
     for name in ("showinfo", "showwarning", "showerror"):
-        monkeypatch.setattr(g.messagebox, name, lambda *a, _n=name, **k: shown.append((_n, a)))
+        monkeypatch.setattr(tk_messagebox, name, lambda *a, _n=name, **k: shown.append((_n, a)))
     try:
         window = g.KWICApp()
     except tk.TclError:  # pragma: no cover - no display
@@ -97,7 +101,7 @@ def test_theme_fonts_are_derived_and_ordered(app):
 
 
 def test_fit_window_never_exceeds_the_screen(app):
-    top = g.tk.Toplevel(app)
+    top = tk.Toplevel(app)
     try:
         width, height = qtheme.fit_window(top, 5000, 5000, 320, 240)
         assert width <= top.winfo_screenwidth()
@@ -126,14 +130,14 @@ def test_helpers_build_table_sort_and_stripe(app):
 def test_helpers_section_field_and_scrollable(app):
     card = qtheme.section(app, "Title", hint="Hint")
     assert card.body.winfo_exists()
-    row = qtheme.field(card.body, "Label", lambda parent: g.ttk.Entry(parent), hint="Why")
+    row = qtheme.field(card.body, "Label", lambda parent: ttk.Entry(parent), hint="Why")
     assert row.winfo_exists()
     scroll = qtheme.ScrollableFrame(app)
     assert scroll.inner.winfo_exists()
 
 
 def test_tooltip_text_can_change(app):
-    button = g.ttk.Button(app, text="x")
+    button = ttk.Button(app, text="x")
     tip = qtheme.tooltip(button, "first")
     tip.set_text("second")
     assert tip.text == "second"
@@ -339,7 +343,7 @@ def _ask_recorder(monkeypatch, answer):
         asked.append(title)
         return answer
 
-    monkeypatch.setattr(g.messagebox, "askyesno", ask)
+    monkeypatch.setattr(tk_messagebox, "askyesno", ask)
     return asked
 
 

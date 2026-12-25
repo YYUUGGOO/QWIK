@@ -10,6 +10,8 @@ import queue
 import pytest
 
 import kwic_pdf_gui as g
+from tkinter import messagebox as tk_messagebox
+from qwik_patch import patch_global
 from qwik import khmorph as km
 
 WORDS = ["林檎", "蜜柑", "芭蕉", "葡萄", "桃"]
@@ -37,8 +39,8 @@ def kh_file(tmp_path):
 def dialog(monkeypatch, kh_file):
     tk = pytest.importorskip("tkinter")
     shown = []
-    monkeypatch.setattr(g.messagebox, "showerror", lambda *a, **k: shown.append(("error", a)))
-    monkeypatch.setattr(g.messagebox, "showwarning", lambda *a, **k: shown.append(("warning", a)))
+    monkeypatch.setattr(tk_messagebox, "showerror", lambda *a, **k: shown.append(("error", a)))
+    monkeypatch.setattr(tk_messagebox, "showwarning", lambda *a, **k: shown.append(("warning", a)))
     jobs = []
     monkeypatch.setattr(g.KHNetworkSettingsWindow, "_start_background",
                         lambda self, job, done: jobs.append((job, done)))
@@ -208,14 +210,14 @@ def test_network_units_match_the_exclude_list_on_the_base_form(monkeypatch, tmp_
     """KH Coder's ignored words match the base form: 行く excludes the token 行っ (base 行く), 行っ does not."""
     import tempfile  # noqa: F401  (kept for parity with the other fixtures)
 
-    monkeypatch.setattr(g, "TOKENIZER_ENGINE", "fugashi")
-    monkeypatch.setattr(g, "TOKENIZER_LANGUAGE", "ja")
+    patch_global(monkeypatch, "TOKENIZER_ENGINE", "fugashi")
+    patch_global(monkeypatch, "TOKENIZER_LANGUAGE", "ja")
     def record(surface, lemma, pos1):
         return {"surface": surface, "normalized": surface, "lemma": lemma, "pos_raw": f"{pos1},自立",
                 "pos1": pos1, "pos2": "自立", "pos3": "", "conj_type": "", "conj_form": ""}
 
     # a second, ordinary word keeps the unit: a unit with only excluded words is dropped, as before
-    monkeypatch.setattr(g, "tokenize_text_records", lambda text: [
+    patch_global(monkeypatch, "tokenize_text_records", lambda text: [
         record("行っ", "行く", "動詞"), record("猫", "猫", "名詞"),
     ])
     path = tmp_path / "exclude_ch.txt"

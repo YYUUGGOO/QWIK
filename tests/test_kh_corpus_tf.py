@@ -8,6 +8,7 @@ import pathlib
 import pytest
 
 import kwic_pdf_gui as g
+from qwik_patch import patch_global
 from qwik import khmorph as km
 from qwik import khwords as kw
 
@@ -106,15 +107,15 @@ def test_file_source_gives_the_whole_text_counts(tmp_path, monkeypatch):
 
 def test_mecab_source_counts_headings_once_each(tmp_path, monkeypatch):
     """The MeCab path: each text once, the heading and the body, tokenised with the usual cache."""
-    monkeypatch.setattr(g, "TOKENIZER_ENGINE", "fugashi")
-    monkeypatch.setattr(g, "TOKENIZER_LANGUAGE", "ja")
+    patch_global(monkeypatch, "TOKENIZER_ENGINE", "fugashi")
+    patch_global(monkeypatch, "TOKENIZER_LANGUAGE", "ja")
     words = ["林檎", "蜜柑"]
 
     def record(word):
         return {"surface": word, "normalized": word, "lemma": word, "pos_raw": "名詞,一般",
                 "pos1": "名詞", "pos2": "一般", "pos3": "", "conj_type": "", "conj_form": ""}
 
-    monkeypatch.setattr(g, "tokenize_text_records", lambda text: [record(w) for w in words if w in text])
+    patch_global(monkeypatch, "tokenize_text_records", lambda text: [record(w) for w in words if w in text])
     path = tmp_path / "mecab_ch.txt"
     path.write_text("<H2>林檎</H2>\n林檎蜜柑\n", encoding="utf-8")
     pages = g.build_heading_units(path)

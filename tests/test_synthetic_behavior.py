@@ -3,6 +3,7 @@ import sqlite3
 import fitz
 
 import kwic_pdf_gui as gui
+from qwik_patch import patch_global
 from pdf_processor import KeywordSearcher, PDFProcessor
 
 
@@ -71,8 +72,8 @@ def test_ipadic_base_forms_and_default_content_eligibility(monkeypatch, tmp_path
         FakeToken("を", ("助詞", "格助詞", "一般", "*", "*", "*", "を", "ヲ", "ヲ")),
         FakeToken("する", ("動詞", "自立", "*", "*", "サ変・スル", "基本形", "する", "スル", "スル")),
     ]
-    monkeypatch.setattr(gui, "get_fugashi_tagger", lambda: lambda _text: tokens)
-    monkeypatch.setattr(gui, "TOKENIZER_ENGINE", "fugashi")
+    patch_global(monkeypatch, "get_fugashi_tagger", lambda: lambda _text: tokens)
+    patch_global(monkeypatch, "TOKENIZER_ENGINE", "fugashi")
 
     records = gui.tokenize_text_records("ignored")
     assert records[0]["lemma"] == "なる"
@@ -204,7 +205,7 @@ def test_khcoder_style_cooccurrence_metrics_and_frequency_filters(tmp_path):
 
 def test_cooccurrence_preserves_term_frequency_but_uses_binary_unit_presence(tmp_path, monkeypatch):
     page = gui.make_text_unit(tmp_path / "repeated.pdf", "pdf", "Page", 1, "alpha alpha beta", page=1)
-    monkeypatch.setattr(gui, "page_tokens", lambda *_args, **_kwargs: ["alpha", "alpha", "beta"])
+    patch_global(monkeypatch, "page_tokens", lambda *_args, **_kwargs: ["alpha", "alpha", "beta"])
 
     edges, weights, metadata = gui.cooccurrence_network(
         [page],
@@ -236,7 +237,7 @@ def test_cooccurrence_defaults_to_sentence_units_and_page_remains_available(tmp_
             return ["alpha", "beta", "alpha", "gamma"]
         return ["alpha", "beta"] if "beta" in unit.text else ["alpha", "gamma"]
 
-    monkeypatch.setattr(gui, "page_tokens", tokens_for_unit)
+    patch_global(monkeypatch, "page_tokens", tokens_for_unit)
     options = {
         "top_terms": 10,
         "top_edges": 10,

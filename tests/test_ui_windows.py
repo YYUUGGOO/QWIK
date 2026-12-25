@@ -243,6 +243,7 @@ def test_preferred_size_is_used_on_the_real_screen(name, app, tmp_path):
 @pytest.mark.parametrize("name", EXPECTED_WINDOWS)
 def test_esc_closes_the_window(name, app, tmp_path):
     window = _build(name, app, tmp_path)
+    window.focus_force()  # key events need the focus, also when the app is in the background
     window.update()
     window.event_generate("<Escape>", when="now")
     window.update()

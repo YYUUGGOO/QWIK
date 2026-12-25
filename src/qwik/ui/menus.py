@@ -12,7 +12,7 @@ class MenusMixin:
 
     def _add_menu_button(self, parent, text, commands):
         """A menu button whose menu holds (label, command) pairs."""
-        button = ttk.Menubutton(parent, text=text)
+        button = ttk.Menubutton(parent, text=text, style="Button.TMenubutton")
         menu = tk.Menu(button, tearoff=False)
         for label, command in commands:
             menu.add_command(label=label, command=command)

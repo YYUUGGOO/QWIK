@@ -42,10 +42,12 @@ class MetadataWindow(tk.Toplevel):
         self.tree.column("pages", width=90, anchor=tk.E)
         self.tree.column("body", width=240, anchor=tk.W)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        qtheme.fit_column_minimums(self.tree)
 
         scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
         x_scroll = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
         self.tree.configure(yscrollcommand=scroll.set, xscrollcommand=x_scroll.set)
+        qtheme.fit_column_minimums(self.tree)
         self.tree.grid(row=0, column=0, sticky="nsew")
         scroll.grid(row=0, column=1, sticky="ns")
         x_scroll.grid(row=1, column=0, sticky="ew")
@@ -54,8 +56,7 @@ class MetadataWindow(tk.Toplevel):
 
         edit_frame = ttk.Frame(main, padding=10)
         main.add(edit_frame, weight=2)
-        # Set after the window is mapped: the table's requested width would otherwise decide the split.
-        self.after_idle(lambda: main.sashpos(0, 560))
+        qtheme.split_panes(main, 0.6)
 
         ttk.Label(edit_frame, text="Publication name").pack(anchor=tk.W)
         self.title_var = tk.StringVar()
@@ -70,14 +71,18 @@ class MetadataWindow(tk.Toplevel):
         ttk.Entry(edit_frame, textvariable=self.date_var, state="readonly").pack(fill=tk.X, pady=(4, 12))
 
         ttk.Label(edit_frame, text="Body preview").pack(anchor=tk.W)
-        self.body_text = tk.Text(edit_frame, height=8, width=34, wrap=tk.WORD)
-        self.body_text.pack(fill=tk.BOTH, expand=True, pady=(4, 12))
+        self.body_text = tk.Text(edit_frame, height=8, width=34, wrap=tk.WORD, **qtheme.TEXT_OPTIONS)
+        self.body_text.pack(fill=tk.X, pady=(4, 12))
 
-        ttk.Button(edit_frame, text="Apply to document", style="Primary.TButton", command=self.apply_metadata).pack(anchor=tk.W)
-        ttk.Button(edit_frame, text="Refresh", command=self.refresh).pack(anchor=tk.W, pady=(8, 0))
+        actions = ttk.Frame(edit_frame)
+        actions.pack(fill=tk.X)
+        ttk.Button(actions, text="Apply to document", style="Primary.TButton", command=self.apply_metadata).pack(side=tk.LEFT)
+        ttk.Button(actions, text="Refresh", command=self.refresh).pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
 
         self.status_var = tk.StringVar(value="")
-        ttk.Label(edit_frame, textvariable=self.status_var, wraplength=320).pack(fill=tk.X, pady=(16, 0))
+        status_label = ttk.Label(edit_frame, textvariable=self.status_var, wraplength=320)
+        status_label.pack(fill=tk.X, pady=(qtheme.SP_SM, 0))
+        qtheme.follow_width(status_label, edit_frame)
 
     def refresh(self):
         self.rows = self.parent.document_metadata_rows()
@@ -151,6 +156,7 @@ class CrossrefWindow(tk.Toplevel):
         self.total_tree.heading("frequency", text="Frequency")
         self.total_tree.column("name", width=360, anchor=tk.W)
         self.total_tree.column("frequency", width=120, anchor=tk.E)
+        qtheme.fit_column_minimums(self.total_tree)
         self.total_tree.pack(fill=tk.BOTH, expand=True)
         for name, count in self.totals.most_common():
             self.total_tree.insert("", tk.END, values=(name, count))
@@ -163,6 +169,7 @@ class CrossrefWindow(tk.Toplevel):
         self.doc_tree.column("document", width=360, anchor=tk.W)
         self.doc_tree.column("name", width=260, anchor=tk.W)
         self.doc_tree.column("frequency", width=100, anchor=tk.E)
+        qtheme.fit_column_minimums(self.doc_tree)
         self.doc_tree.pack(fill=tk.BOTH, expand=True)
         for document in sorted(self.per_document):
             for name, count in self.per_document[document].most_common():
@@ -174,6 +181,7 @@ class CrossrefWindow(tk.Toplevel):
         self.example_tree.heading("example", text="Reference snippet")
         self.example_tree.column("name", width=220, anchor=tk.W)
         self.example_tree.column("example", width=700, anchor=tk.W)
+        qtheme.fit_column_minimums(self.example_tree)
         self.example_tree.pack(fill=tk.BOTH, expand=True)
         for name in sorted(self.examples):
             for example in self.examples[name]:

@@ -61,7 +61,11 @@ class SourcesPageMixin:
                 "units": 70, "body": 320, "path": 420,
             },
             height=8,
+            text_columns=("filename", "title", "author", "body", "path"),
+            numeric=("units",),
         )
+        self._path_tip = qtheme.tooltip(self.source_tree, "")
+        self.source_tree.bind("<Motion>", self._update_path_tip, add="+")
         self.source_tree.container.pack(fill=tk.BOTH, expand=True)
         self.source_hint = ttk.Frame(self.source_tree.container, style="Card.TFrame", padding=qtheme.SP_LG)
         ttk.Label(
@@ -74,7 +78,7 @@ class SourcesPageMixin:
 
         biblio = qtheme.section(page, "Bibliography", hint="Match BibTeX entries and metadata to the documents.")
         biblio.pack(fill=tk.X, pady=(qtheme.SP_MD, 0))
-        row = ttk.Frame(biblio.body, style="Card.TFrame")
+        row = ttk.Frame(biblio.body, style="CardBody.TFrame")
         row.pack(fill=tk.X)
         biblio_notes = self._note_row(biblio.body, card=True)
         ttk.Button(row, text="Load BibTeX…", command=self.load_bibtex).pack(side=tk.LEFT)
@@ -86,6 +90,14 @@ class SourcesPageMixin:
         self._gate("crossref", crossref_button, "pages", "Look up citations in Crossref.", "Crossref: index sources first.", note_parent=biblio_notes)
         ttk.Label(row, textvariable=self.bib_status_var, style="CardStatus.TLabel").pack(side=tk.LEFT, padx=(qtheme.SP_MD, 0))
         return page
+
+    def _update_path_tip(self, event):
+        """The full path of the row under the pointer, in the path column's tooltip."""
+        tree = self.source_tree
+        item = tree.identify_row(event.y)
+        is_path = tree.identify_column(event.x) == f"#{len(tree['columns'])}"
+        full = self.source_item_paths.get(item, "") if item and is_path else ""
+        self._path_tip.set_text(full)
 
     def request_remove_all(self):
         count = len(self.pdf_paths)
@@ -181,7 +193,7 @@ class SourcesPageMixin:
                     row["source_type"],
                     row["pages"],
                     row["body_preview"],
-                    row["path"],
+                    qtheme.shorten_path(row["path"]),
                 ),
             )
             if selected_document_id and row["document_id"] == selected_document_id:

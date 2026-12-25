@@ -308,7 +308,7 @@ class TXTImportSettingsWindow(tk.Toplevel):
             lambda row: ttk.Combobox(row, textvariable=self.title_tag_var, values=self.TAGS, state="readonly", width=8),
             hint="Line that holds the title.", hint_style="CardHint.TLabel", style="CardMuted.TLabel",
         ).pack(fill=tk.X, pady=qtheme.SP_XS)
-        body_row = ttk.Frame(basic.body, style="Card.TFrame")
+        body_row = ttk.Frame(basic.body, style="CardBody.TFrame")
         body_row.pack(fill=tk.X, pady=(qtheme.SP_SM, 0))
         ttk.Label(body_row, text="Body tags", style="CardMuted.TLabel", width=18, anchor="w").pack(side=tk.LEFT)
         defaults = set(DEFAULT_TXT_PARSE_SETTINGS["body_tags"])
@@ -325,13 +325,14 @@ class TXTImportSettingsWindow(tk.Toplevel):
         preview.pack(fill=tk.BOTH, expand=True, pady=(qtheme.SP_MD, 0))
         self.sample_tree = qtheme.table(preview.body, ("date", "title", "body"),
                                         headings={"date": "Date", "title": "Title", "body": "Body sample"},
-                                        widths={"date": 100, "title": 300, "body": 520}, height=6)
+                                        widths={"date": 100, "title": 240, "body": 380}, height=6,
+                                        text_columns=("title", "body"))
         self.sample_tree.container.pack(fill=tk.BOTH, expand=True)
 
         advanced = qtheme.section(outer, "Advanced: text sample", hint="The beginning of the file as read, to check the encoding and the tags.")
         advanced.pack(fill=tk.BOTH, expand=True, pady=(qtheme.SP_MD, 0))
         raw_frame = advanced.body
-        self.raw_text = tk.Text(raw_frame, height=6, wrap=tk.WORD)
+        self.raw_text = tk.Text(raw_frame, height=6, wrap=tk.WORD, **qtheme.TEXT_OPTIONS)
         raw_scroll = ttk.Scrollbar(raw_frame, orient=tk.VERTICAL, command=self.raw_text.yview)
         self.raw_text.configure(yscrollcommand=raw_scroll.set)
         self.raw_text.grid(row=0, column=0, sticky="nsew")
@@ -433,7 +434,7 @@ class TermFrequencySettingsWindow(tk.Toplevel):
             ttk.Checkbutton(types.body, text=pos, variable=var, style="Card.TCheckbutton").grid(
                 row=index // 3, column=index % 3, sticky=tk.W, padx=(0, qtheme.SP_LG), pady=qtheme.SP_XS
             )
-        pos_buttons = ttk.Frame(types.body, style="Card.TFrame")
+        pos_buttons = ttk.Frame(types.body, style="CardBody.TFrame")
         pos_buttons.grid(row=len(POS_CATEGORIES) // 3 + 1, column=0, columnspan=3, sticky=tk.W, pady=(qtheme.SP_SM, 0))
         ttk.Button(pos_buttons, text="Content words", command=self.select_content_pos).pack(side=tk.LEFT)
         ttk.Button(pos_buttons, text="All", command=self.select_all_pos).pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
@@ -547,7 +548,7 @@ class CooccurrenceSettingsWindow(tk.Toplevel):
             ttk.Checkbutton(types.body, text=pos, variable=var, style="Card.TCheckbutton").grid(
                 row=index // 3, column=index % 3, sticky=tk.W, padx=(0, qtheme.SP_LG), pady=qtheme.SP_XS
             )
-        pos_buttons = ttk.Frame(types.body, style="Card.TFrame")
+        pos_buttons = ttk.Frame(types.body, style="CardBody.TFrame")
         pos_buttons.grid(row=len(POS_CATEGORIES) // 3 + 1, column=0, columnspan=3, sticky=tk.W, pady=(qtheme.SP_SM, 0))
         ttk.Button(pos_buttons, text="Content words", command=self.select_content_pos).pack(side=tk.LEFT)
         ttk.Button(pos_buttons, text="All", command=self.select_all_pos).pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
@@ -584,7 +585,7 @@ class CooccurrenceSettingsWindow(tk.Toplevel):
             ("Highlight Prim minimum spanning tree", self.mst_highlight_var), ("Draw MST only", self.mst_only_var),
             ("Use small circles for nodes", self.small_nodes_var),
         ]
-        checks_frame = ttk.Frame(network.body, style="Card.TFrame")
+        checks_frame = ttk.Frame(network.body, style="CardBody.TFrame")
         checks_frame.pack(fill=tk.X, pady=(qtheme.SP_SM, 0))
         for index, (text, var) in enumerate(checks):
             ttk.Checkbutton(checks_frame, text=text, variable=var, style="Card.TCheckbutton").grid(

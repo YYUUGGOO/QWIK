@@ -21,6 +21,7 @@ BG = "#F6F7F9"          # window background
 SURFACE = "#FFFFFF"     # cards, fields, tables
 SIDEBAR = "#EEF1F5"     # navigation column, table headers, status bar
 BORDER = "#D5DAE1"
+CONTROL_BORDER = "#A3AEBB"  # outline of buttons: visible on the white button and the grey window
 TEXT = "#1B2430"
 MUTED = "#5A6675"
 ACCENT = "#1F5FA8"
@@ -112,12 +113,88 @@ def apply_theme(root):
     root.configure(background=BG)
     _option_defaults(root, fonts["ui"])
     _configure_styles(style, fonts)
+    _configure_checks(root, style)
     return fonts
+
+
+# Images for the check boxes, kept here so Tk does not free them. A 15 px box (1 px outline) in an
+# image 20 px wide: the last 5 columns are transparent, a gap before the label text.
+CHECK_SIZE = (20, 15)
+_CHECK_IMAGES: dict[str, tk.PhotoImage] = {}
+_CHECK_MARK = ((3, 7), (4, 8), (5, 9), (6, 10), (7, 9), (8, 8), (9, 7), (10, 6), (11, 5))
+
+
+def _check_image(root, fill, border, mark):
+    width, height = CHECK_SIZE
+    box = 15
+    image = tk.PhotoImage(master=root, width=width, height=height)
+    for y in range(box):
+        for x in range(box):
+            edge = x in (0, box - 1) or y in (0, box - 1)
+            image.put(border if edge else fill, to=(x, y, x + 1, y + 1))
+    if mark:
+        for x, y in _CHECK_MARK:
+            for py in (y, y - 1):
+                image.put(mark, to=(x, py, x + 1, py + 1))
+    return image
+
+
+def _configure_checks(root, style):
+    """Check boxes with a check mark (not the clam cross): on, off and disabled, for TCheckbutton."""
+    images = {
+        "off": _check_image(root, SURFACE, "#7C8896", None),
+        "on": _check_image(root, ACCENT, ACCENT, WHITE),
+        "off_disabled": _check_image(root, BG, CONTROL_BORDER, None),
+        "on_disabled": _check_image(root, CONTROL_BORDER, CONTROL_BORDER, WHITE),
+    }
+    _CHECK_IMAGES.clear()
+    _CHECK_IMAGES.update(images)
+    style.element_create(
+        "Qwik.Check.indicator", "image", images["off"],
+        ("disabled selected", images["on_disabled"]),
+        ("disabled", images["off_disabled"]),
+        ("selected", images["on"]),
+        sticky="w",
+    )
+    style.layout("TCheckbutton", _replace_element(style.layout("TCheckbutton"), "Checkbutton.indicator", "Qwik.Check.indicator"))
+
+
+def _replace_element(layout, old, new):
+    """A copy of a ttk layout with one element renamed (children are walked too)."""
+    result = []
+    for name, options in layout:
+        options = dict(options or {})
+        if name == old:
+            name = new
+        if "children" in options:
+            options["children"] = _replace_element(options["children"], old, new)
+        result.append((name, options))
+    return result
+
+
+# Plain text boxes: a thin, quiet outline (the default Tk frame is a thick black ring).
+TEXT_OPTIONS = dict(
+    highlightthickness=1,
+    highlightbackground=BORDER,
+    highlightcolor=FOCUS,
+    borderwidth=0,
+    relief="flat",
+)
 
 
 def _option_defaults(root, ui_font):
     """Colours for plain Tk widgets (Text, Canvas, Listbox, Menu, Toplevel, combobox popdown)."""
-    root.option_add("*Font", ui_font, 80)
+    # Only plain Tk classes take the font from the option database. A global "*Font" would also set
+    # ttk widgets' own font option, which overrides the style font (headings and bold text would not show).
+    for cls in ("Text", "Listbox", "Menu", "TCombobox*Listbox", "Entry", "Message"):
+        root.option_add(f"*{cls}.font", ui_font, 80)
+    root.option_add("*Canvas.highlightThickness", 0, 80)
+    for cls in ("Text", "Listbox"):
+        root.option_add(f"*{cls}.highlightThickness", TEXT_OPTIONS["highlightthickness"], 80)
+        root.option_add(f"*{cls}.highlightBackground", BORDER, 80)
+        root.option_add(f"*{cls}.highlightColor", FOCUS, 80)
+        root.option_add(f"*{cls}.borderWidth", 0, 80)
+        root.option_add(f"*{cls}.relief", "flat", 80)
     root.option_add("*Background", SURFACE, 80)
     root.option_add("*Foreground", TEXT, 80)
     root.option_add("*Toplevel.background", BG, 80)
@@ -169,7 +246,9 @@ def _configure_styles(style, fonts):
 
     # Frames and labels
     style.configure("TFrame", background=BG)
+    # Card.TFrame: the bordered outermost frame of a card. CardBody.TFrame: rows inside a card, no border.
     style.configure("Card.TFrame", background=SURFACE, bordercolor=BORDER, relief="solid", borderwidth=1)
+    style.configure("CardBody.TFrame", background=SURFACE, borderwidth=0, relief="flat")
     style.configure("Sidebar.TFrame", background=SIDEBAR)
     style.configure("StatusBar.TFrame", background=SIDEBAR, bordercolor=BORDER, relief="solid", borderwidth=1)
     style.configure("TLabel", background=BG, foreground=TEXT, font=ui)
@@ -187,26 +266,57 @@ def _configure_styles(style, fonts):
     style.configure("TSeparator", background=BORDER)
 
     # Buttons: quiet by default, one Primary per view or dialog, Danger for destructive actions.
+    # Every button style sets relief, border and bevel colours itself, so none inherits another's.
+    # clam draws the outline only with relief "solid"; "flat" draws no border at all.
     style.configure(
         "TButton",
         background=SURFACE,
         foreground=TEXT,
-        bordercolor=BORDER,
+        bordercolor=CONTROL_BORDER,
         lightcolor=SURFACE,
-        darkcolor=BORDER,
+        darkcolor=SURFACE,
         focuscolor=FOCUS,
+        borderwidth=1,
+        relief="solid",
         padding=(SP_MD, SP_SM - 2),
-        relief="flat",
         font=ui,
     )
     style.map(
         "TButton",
         background=[("disabled", BG), ("pressed", ACCENT_TINT), ("active", ACCENT_TINT)],
         foreground=[("disabled", MUTED)],
-        bordercolor=[("focus", FOCUS)],
+        bordercolor=[("disabled", BORDER), ("focus", FOCUS), ("pressed", MUTED), ("active", MUTED)],
+        lightcolor=[("disabled", BG), ("focus", FOCUS), ("active", ACCENT_TINT)],
+        darkcolor=[("disabled", BG), ("focus", FOCUS), ("active", ACCENT_TINT)],
     )
-    style.configure("TMenubutton", background=SURFACE, foreground=TEXT, bordercolor=BORDER, padding=(SP_MD, SP_SM - 2))
-    style.map("TMenubutton", background=[("disabled", BG), ("active", ACCENT_TINT)], foreground=[("disabled", MUTED)])
+    style.configure(
+        "TMenubutton",
+        background=SURFACE,
+        foreground=TEXT,
+        bordercolor=CONTROL_BORDER,
+        lightcolor=SURFACE,
+        darkcolor=SURFACE,
+        borderwidth=1,
+        relief="solid",
+        padding=(SP_MD, SP_SM - 2),
+        font=ui,
+    )
+    style.map(
+        "TMenubutton",
+        background=[("disabled", BG), ("active", ACCENT_TINT)],
+        foreground=[("disabled", MUTED)],
+        bordercolor=[("disabled", BORDER), ("focus", FOCUS), ("pressed", MUTED), ("active", MUTED)],
+        lightcolor=[("disabled", BG), ("focus", FOCUS), ("active", ACCENT_TINT)],
+        darkcolor=[("disabled", BG), ("focus", FOCUS), ("active", ACCENT_TINT)],
+    )
+    # Menu buttons that sit in a button row: same width as a button (no arrow), the text says what opens.
+    style.layout("Button.TMenubutton", [
+        ("Menubutton.border", {"sticky": "nswe", "children": [
+            ("Menubutton.focus", {"sticky": "nswe", "children": [
+                ("Menubutton.padding", {"sticky": "nswe", "children": [("Menubutton.label", {"sticky": "nswe"})]}),
+            ]}),
+        ]}),
+    ])
     style.configure(
         "Primary.TButton",
         background=ACCENT,
@@ -214,6 +324,8 @@ def _configure_styles(style, fonts):
         bordercolor=ACCENT,
         lightcolor=ACCENT,
         darkcolor=ACCENT,
+        borderwidth=1,
+        relief="solid",
         padding=(SP_MD, SP_SM - 2),
         font=bold,
     )
@@ -221,7 +333,9 @@ def _configure_styles(style, fonts):
         "Primary.TButton",
         background=[("disabled", ACCENT_DISABLED), ("pressed", ACCENT_HOVER), ("active", ACCENT_HOVER)],
         foreground=[("disabled", WHITE)],
-        bordercolor=[("focus", TEXT)],
+        bordercolor=[("disabled", ACCENT_DISABLED), ("focus", TEXT), ("pressed", ACCENT_HOVER), ("active", ACCENT_HOVER)],
+        lightcolor=[("disabled", ACCENT_DISABLED), ("pressed", ACCENT_HOVER), ("active", ACCENT_HOVER)],
+        darkcolor=[("disabled", ACCENT_DISABLED), ("pressed", ACCENT_HOVER), ("active", ACCENT_HOVER)],
     )
     style.configure(
         "Danger.TButton",
@@ -230,12 +344,18 @@ def _configure_styles(style, fonts):
         bordercolor=DANGER,
         lightcolor=DANGER,
         darkcolor=DANGER,
+        borderwidth=1,
+        relief="solid",
         padding=(SP_MD, SP_SM - 2),
+        font=ui,
     )
     style.map(
         "Danger.TButton",
         background=[("disabled", ACCENT_DISABLED), ("pressed", DANGER_HOVER), ("active", DANGER_HOVER)],
         foreground=[("disabled", WHITE)],
+        bordercolor=[("disabled", ACCENT_DISABLED), ("focus", TEXT), ("pressed", DANGER_HOVER), ("active", DANGER_HOVER)],
+        lightcolor=[("disabled", ACCENT_DISABLED), ("pressed", DANGER_HOVER), ("active", DANGER_HOVER)],
+        darkcolor=[("disabled", ACCENT_DISABLED), ("pressed", DANGER_HOVER), ("active", DANGER_HOVER)],
     )
     # Sidebar navigation: flat, left aligned; the current page is marked with the 'selected' state.
     style.configure(
@@ -245,6 +365,8 @@ def _configure_styles(style, fonts):
         bordercolor=SIDEBAR,
         lightcolor=SIDEBAR,
         darkcolor=SIDEBAR,
+        borderwidth=0,
+        relief="flat",
         anchor="w",
         padding=(SP_LG, SP_SM),
     )
@@ -252,6 +374,9 @@ def _configure_styles(style, fonts):
         "Nav.TButton",
         background=[("selected", ACCENT_TINT), ("active", ACCENT_TINT)],
         foreground=[("selected", ACCENT), ("disabled", MUTED)],
+        bordercolor=[("selected", ACCENT_TINT), ("active", ACCENT_TINT)],
+        lightcolor=[("selected", ACCENT_TINT), ("active", ACCENT_TINT)],
+        darkcolor=[("selected", ACCENT_TINT), ("active", ACCENT_TINT)],
     )
 
     # Fields: visible focus ring (accent border) on entries, comboboxes and spinboxes.
@@ -369,16 +494,59 @@ def row_height(widget_font=None):
 
 # ---------------------------------------------------------------- layout helpers
 
-def section(parent, title, hint=None, wraplength=520):
+def shorten_path(path, keep=2):
+    """The last `keep` parts of a path with '…/' in front, e.g. '…/corpus/2020/file.pdf'. Short paths are unchanged."""
+    from pathlib import PurePath
+
+    parts = PurePath(str(path)).parts
+    if len(parts) <= keep + 1:
+        return str(path)
+    return "…/" + "/".join(parts[-keep:])
+
+
+def fit_column_minimums(tree):
+    """The rule of table() for a Treeview built elsewhere: no column narrower than its heading."""
+    try:
+        heading_font = font("bold")
+    except KeyError:  # no apply_theme() yet (plain tests): measure with the default font
+        heading_font = tkfont.nametofont("TkDefaultFont")
+    for column in tree["columns"]:
+        text = str(tree.heading(column, "text"))
+        minimum = max(56, heading_font.measure(text) + 2 * SP_MD)
+        tree.column(column, minwidth=minimum, width=max(minimum, int(tree.column(column, "width"))))
+    return tree
+
+
+def split_panes(paned, share):
+    """Give the first of two panes `share` of the width. Set on the first real size of the paned window
+    (before that its width is 1 and a sash position would collapse the pane); the user can move it later."""
+    def first_size(event):
+        if event.width > 1:
+            paned.unbind("<Configure>")
+            paned.sashpos(0, int(event.width * share))
+
+    paned.bind("<Configure>", first_size, add="+")
+
+
+def follow_width(label, container, inset=0):
+    """Wrap label's text at the width of container (minus inset), so text uses the whole card."""
+    def resize(event):
+        label.configure(wraplength=max(160, event.width - inset))
+
+    container.bind("<Configure>", resize, add="+")
+    return label
+
+
+def section(parent, title, hint=None, wraplength=None):
     """A white card with a bold title and an optional muted hint. Returns the card;
-    add the content to card.body and pack the card."""
+    add the content to card.body and pack the card. The hint wraps at the card's width."""
     card = ttk.Frame(parent, style="Card.TFrame", padding=SP_MD)
     ttk.Label(card, text=title, style="CardHeading.TLabel").pack(anchor="w")
     if hint:
-        ttk.Label(card, text=hint, style="CardHint.TLabel", wraplength=wraplength, justify="left").pack(
-            anchor="w", pady=(SP_XS, 0)
-        )
-    body = ttk.Frame(card, style="Card.TFrame")
+        hint_label = ttk.Label(card, text=hint, style="CardHint.TLabel", wraplength=wraplength or 520, justify="left")
+        hint_label.pack(anchor="w", pady=(SP_XS, 0))
+        follow_width(hint_label, card, inset=2 * SP_MD + 2)
+    body = ttk.Frame(card, style="CardBody.TFrame")
     body.pack(fill=tk.BOTH, expand=True, pady=(SP_SM, 0))
     card.body = body
     return card
@@ -388,13 +556,16 @@ def field(parent, label, make_widget, hint=None, label_width=18, style="TLabel",
     """One labelled row: label, the widget, and an optional hint. make_widget(row) must create the
     widget with row as its parent; a ready widget is accepted only if its parent is row's child.
     Returns the row frame (pack or grid it). Use hint_style='CardHint.TLabel' inside cards."""
-    row = ttk.Frame(parent, style="Card.TFrame" if hint_style == "CardHint.TLabel" else "TFrame")
+    row = ttk.Frame(parent, style="CardBody.TFrame" if hint_style == "CardHint.TLabel" else "TFrame")
     ttk.Label(row, text=label, width=label_width, anchor="w", style=style).grid(row=0, column=0, sticky="w")
     widget = make_widget(row) if callable(make_widget) else make_widget
     widget.grid(row=0, column=1, sticky="w", padx=(SP_SM, 0))
     if hint:
-        ttk.Label(row, text=hint, style=hint_style).grid(row=0, column=2, sticky="w", padx=(SP_SM, 0))
-    row.columnconfigure(2, weight=1)
+        # The hint wraps on a line of its own, under the control, so it never widens the row.
+        hint_label = ttk.Label(row, text=hint, style=hint_style, justify="left")
+        hint_label.grid(row=1, column=1, columnspan=2, sticky="w", padx=(SP_SM, 0), pady=(SP_XS, 0))
+        follow_width(hint_label, row, inset=label_width * 7 + SP_SM)
+    row.columnconfigure(1, weight=1)
     return row
 
 
@@ -558,7 +729,8 @@ class ScrollableFrame(ttk.Frame):
         self.scrollbar = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.inner = ttk.Frame(self)
-        self._window_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        # The content keeps a small margin inside the canvas, so the border of a card at the edge is not cut off.
+        self._window_id = self.canvas.create_window((SP_XS, SP_XS), window=self.inner, anchor="nw")
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.scrollbar.grid(row=0, column=1, sticky="ns")
         self.rowconfigure(0, weight=1)
@@ -571,7 +743,7 @@ class ScrollableFrame(ttk.Frame):
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
 
     def _match_width(self, event):
-        self.canvas.itemconfigure(self._window_id, width=event.width)
+        self.canvas.itemconfigure(self._window_id, width=max(1, event.width - 2 * SP_XS))
 
     def scroll_for_wheel(self, event):
         """Scroll by one step for a wheel event; nothing happens when the content fits."""
@@ -623,21 +795,35 @@ def _install_wheel_router(top):
         top.bind(sequence, route, add="+")
 
 
-def table(parent, columns, headings=None, widths=None, sortable=False, height=10, show="headings"):
+def table(parent, columns, headings=None, widths=None, sortable=False, height=10, show="headings",
+          text_columns=None, numeric=()):
     """Treeview with vertical and horizontal scrollbars, in its own frame.
 
     columns: column ids; headings: dict id -> text (defaults to the ids);
-    widths: dict id -> pixel width. sortable=True makes the headers sort by
-    that column (use only where the order carries no meaning of its own).
+    widths: dict id -> preferred pixel width. Every column gets a minimum width from its heading, so
+    no column can shrink to a letter. Only text_columns stretch when the table is resized (None: all
+    of them); numeric columns are right-aligned, with their heading. sortable=True makes the headers
+    sort by that column (use only where the order carries no meaning of its own).
     Returns the Treeview; tree.container is the frame to grid/pack.
     """
     container = ttk.Frame(parent)
     tree = ttk.Treeview(container, columns=tuple(columns), show=show, height=height)
     headings = headings or {}
     widths = widths or {}
+    stretching = set(columns) if text_columns is None else set(text_columns)
+    heading_font = font("bold")
     for column in columns:
-        tree.heading(column, text=headings.get(column, column))
-        tree.column(column, width=widths.get(column, 140), anchor="w", stretch=True)
+        text = headings.get(column, column)
+        anchor = "e" if column in numeric else "w"
+        tree.heading(column, text=text, anchor=anchor)
+        minimum = max(56, heading_font.measure(text) + 2 * SP_MD)
+        tree.column(
+            column,
+            width=max(minimum, widths.get(column, 140)),
+            minwidth=minimum,
+            anchor=anchor,
+            stretch=column in stretching,
+        )
     if sortable:
         for column in columns:
             tree.heading(column, command=lambda c=column: sort_table(tree, c))

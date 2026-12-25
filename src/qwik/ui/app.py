@@ -146,13 +146,19 @@ class KWICApp(SourcesPageMixin, WordsPageMixin, ConcordancePageMixin, CodesPageM
         )
         ttk.Separator(side).pack(fill=tk.X, pady=qtheme.SP_MD)
         for index, (key, label) in enumerate(MAIN_PAGES, start=1):
+            row = ttk.Frame(side, style="Sidebar.TFrame")
+            row.pack(fill=tk.X, pady=2)
+            # The number sits in its own fixed-width column so the labels line up; clicking it also opens the page.
+            number = ttk.Label(row, text=str(index), style="Sidebar.TLabel", width=2, anchor="e")
+            number.pack(side=tk.LEFT, padx=(0, qtheme.SP_SM))
             button = ttk.Button(
-                side,
-                text=f"{index}  {label}",
+                row,
+                text=label,
                 style="Nav.TButton",
                 command=lambda page_key=key: self.show_page(page_key),
             )
-            button.pack(fill=tk.X, pady=2)
+            button.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            number.bind("<Button-1>", lambda _event, page_key=key: self.show_page(page_key))
             self._nav_buttons[key] = button
 
     def _build_status_bar(self):
@@ -174,16 +180,28 @@ class KWICApp(SourcesPageMixin, WordsPageMixin, ConcordancePageMixin, CodesPageM
 
     def _page_header(self, page, title, hint):
         ttk.Label(page, text=title, style="Heading.TLabel").pack(anchor="w")
-        ttk.Label(page, text=hint, style="Muted.TLabel", wraplength=720, justify="left").pack(
-            anchor="w", pady=(qtheme.SP_XS, qtheme.SP_MD)
-        )
+        hint_label = ttk.Label(page, text=hint, style="Muted.TLabel", wraplength=720, justify="left")
+        hint_label.pack(anchor="w", pady=(qtheme.SP_XS, qtheme.SP_MD))
+        qtheme.follow_width(hint_label, page)
 
     def _note_row(self, parent, card=False):
         """A line under a row of controls that holds the reasons for disabled controls."""
-        row = ttk.Frame(parent, style="Card.TFrame" if card else "TFrame")
+        row = ttk.Frame(parent, style="CardBody.TFrame" if card else "TFrame")
         row.pack(fill=tk.X, pady=(qtheme.SP_XS, 0))
         row.note_style = "CardHint.TLabel" if card else "Hint.TLabel"
+        row.note_visible = True
         return row
+
+    @staticmethod
+    def _set_note_row_visible(row, visible):
+        """An empty note row takes no space: it is unmapped when it holds no reason."""
+        if visible == row.note_visible:
+            return
+        row.note_visible = visible
+        if visible:
+            row.pack(fill=tk.X, pady=(qtheme.SP_XS, 0))
+        else:
+            row.pack_forget()
 
     def _gate(self, key, widget, need, desc, reason, note_parent=None):
         """Register a control whose enabled state follows refresh_action_states().
@@ -230,12 +248,18 @@ class KWICApp(SourcesPageMixin, WordsPageMixin, ConcordancePageMixin, CodesPageM
         Called after indexing, Remove all, new/open project, save, codebook load, word-list load and
         search, so no control or label can show a stale state. Safe on test stubs."""
         needs = self._need_flags()
-        for entry in self.__dict__.get("_action_states", {}).values():
+        entries = list(self.__dict__.get("_action_states", {}).values())
+        reason_rows = {}
+        for entry in entries:
             enabled = needs.get(entry["need"], True)
             entry["widget"].state(["!disabled"] if enabled else ["disabled"])
             entry["tip"].set_text(entry["desc"] if enabled else entry["reason"])
             if entry["note"] is not None:
                 entry["note"].configure(text="" if enabled else entry["reason"])
+                row = entry["note"].master
+                reason_rows[id(row)] = (row, reason_rows.get(id(row), (row, False))[1] or not enabled)
+        for row, has_reason in reason_rows.values():
+            self._set_note_row_visible(row, has_reason)
         for menu, label, need in self.__dict__.get("_gated_menu_items", []):
             menu.entryconfigure(label, state="normal" if needs.get(need, True) else "disabled")
 

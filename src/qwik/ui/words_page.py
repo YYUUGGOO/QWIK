@@ -29,7 +29,7 @@ class WordsPageMixin:
 
         tokenizer = qtheme.section(page, "Tokenizer", hint="How the Japanese text is split into words.")
         tokenizer.pack(fill=tk.X)
-        row = ttk.Frame(tokenizer.body, style="Card.TFrame")
+        row = ttk.Frame(tokenizer.body, style="CardBody.TFrame")
         row.pack(fill=tk.X)
         ttk.Radiobutton(
             row, text="fugashi (IPADIC)", value="fugashi",
@@ -55,7 +55,7 @@ class WordsPageMixin:
 
         lists = qtheme.section(page, "Word lists", hint="Each list is read from a plain text file, one entry per line.")
         lists.pack(fill=tk.X, pady=(qtheme.SP_MD, 0))
-        grid = ttk.Frame(lists.body, style="Card.TFrame")
+        grid = ttk.Frame(lists.body, style="CardBody.TFrame")
         grid.pack(fill=tk.X)
         grid.columnconfigure(1, weight=1)
         word_lists = (
@@ -70,7 +70,7 @@ class WordsPageMixin:
             ttk.Label(grid, text=label, style="CardHeading.TLabel").grid(
                 row=row_index, column=0, sticky="w", padx=(0, qtheme.SP_MD), pady=qtheme.SP_XS
             )
-            text_column = ttk.Frame(grid, style="Card.TFrame")
+            text_column = ttk.Frame(grid, style="CardBody.TFrame")
             text_column.grid(row=row_index, column=1, sticky="w", pady=qtheme.SP_XS)
             ttk.Label(text_column, text=hint, style="CardHint.TLabel").pack(anchor="w")
             ttk.Label(text_column, textvariable=status_var, style="CardStatus.TLabel").pack(anchor="w")
@@ -80,7 +80,7 @@ class WordsPageMixin:
 
         actions = qtheme.section(page, "Prepare and search", hint="These need indexed sources.")
         actions.pack(fill=tk.X, pady=(qtheme.SP_MD, 0))
-        row = ttk.Frame(actions.body, style="Card.TFrame")
+        row = ttk.Frame(actions.body, style="CardBody.TFrame")
         row.pack(fill=tk.X)
         run_button = ttk.Button(row, text="Run pre-processing", style="Primary.TButton", command=self.run_preprocessing)
         run_button.pack(side=tk.LEFT)

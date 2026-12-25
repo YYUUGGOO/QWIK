@@ -97,7 +97,7 @@ class KHNetworkSettingsWindow(tk.Toplevel):
         pos_frame = ttk.Frame(left)
         pos_frame.grid(row=7, column=0, columnspan=2, sticky="nsew")
         left.rowconfigure(7, weight=1)
-        canvas = tk.Canvas(pos_frame, height=230, width=300, highlightthickness=0)
+        canvas = tk.Canvas(pos_frame, height=160, width=220, highlightthickness=0, borderwidth=0)
         scroll = ttk.Scrollbar(pos_frame, orient=tk.VERTICAL, command=canvas.yview)
         inner = ttk.Frame(canvas)
         window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
@@ -147,10 +147,12 @@ class KHNetworkSettingsWindow(tk.Toplevel):
         self.split_note_var = tk.StringVar(value="")
         ttk.Label(split, textvariable=self.split_note_var, wraplength=380, justify=tk.LEFT).grid(
             row=3, column=0, columnspan=2, sticky="w")
-        ttk.Label(
-            left, wraplength=380, justify=tk.LEFT,
+        join_note = ttk.Label(
+            left, wraplength=340, justify=tk.LEFT,
             text="Join rules act as KH Coder's forced words; the exclude list acts as its ignored words.",
-        ).grid(row=10, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        )
+        join_note.grid(row=10, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        qtheme.follow_width(join_note, left, inset=2 * qtheme.SP_MD + 16)
 
         self._build_options(right)
 
@@ -219,12 +221,12 @@ class KHNetworkSettingsWindow(tk.Toplevel):
         corr_row = ttk.Frame(right)
         corr_row.grid(row=row, column=0, columnspan=3, sticky="w", pady=(4, 0))
         self.correlation_on = tk.BooleanVar(value=False)
-        ttk.Checkbutton(corr_row, text="Explore changes in co-occurrence patterns: correlation with",
-                        variable=self.correlation_on, command=self._update_option_state).pack(side=tk.LEFT)
+        ttk.Checkbutton(corr_row, text="Explore changes in co-occurrence: correlation with",
+                        variable=self.correlation_on, command=self._update_option_state).pack(anchor="w")
         self.correlation_var = tk.StringVar(value="Position")
         self.correlation_box = ttk.Combobox(corr_row, textvariable=self.correlation_var, width=12, state="readonly",
                                             values=["Position", "Heading1", "Heading2", "Heading3", "Heading4", "Heading5"])
-        self.correlation_box.pack(side=tk.LEFT, padx=4)
+        self.correlation_box.pack(anchor="w", padx=(24, 0), pady=(2, 0))
         row += 1
 
         size_row = ttk.LabelFrame(right, text="Plot", padding=4)
@@ -317,6 +319,11 @@ class KHNetworkSettingsWindow(tk.Toplevel):
             var = tk.BooleanVar(value=False)
             ttk.Checkbutton(self.pos_inner, text=name, variable=var).pack(anchor="w")
             self.pos_vars[name] = var
+        # The list shows whole rows only: its height is a whole number of rows (at most eight).
+        rows = self.pos_inner.winfo_children()
+        if rows:
+            row_height = max(child.winfo_reqheight() for child in rows)
+            self.pos_canvas.configure(height=min(8, len(rows)) * row_height)
 
     def _set_pos(self, value):
         for var in self.pos_vars.values():

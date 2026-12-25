@@ -48,7 +48,7 @@ class AnalysisDashboardWindow(tk.Toplevel):
     def canvas_tab(self, notebook, title):
         frame = ttk.Frame(notebook)
         notebook.add(frame, text=title)
-        canvas = tk.Canvas(frame, background=qtheme.SURFACE)
+        canvas = tk.Canvas(frame, background=qtheme.SURFACE, highlightthickness=0, borderwidth=0)
         y_scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=canvas.yview)
         x_scroll = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=canvas.xview)
         canvas.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set, scrollregion=(0, 0, 1200, 800))
@@ -64,10 +64,10 @@ class AnalysisDashboardWindow(tk.Toplevel):
     def add_overview_tab(self, notebook):
         outer = ttk.Frame(notebook)
         notebook.add(outer, text="Overview")
-        canvas = tk.Canvas(outer, background=qtheme.SURFACE)
+        canvas = tk.Canvas(outer, background=qtheme.SURFACE, highlightthickness=0, borderwidth=0)
         y_scroll = ttk.Scrollbar(outer, orient=tk.VERTICAL, command=canvas.yview)
         x_scroll = ttk.Scrollbar(outer, orient=tk.HORIZONTAL, command=canvas.xview)
-        frame = ttk.Frame(canvas, padding=12)
+        frame = ttk.Frame(canvas, padding=12, style="CardBody.TFrame")
         window_id = canvas.create_window((0, 0), window=frame, anchor=tk.NW)
         canvas.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
         canvas.grid(row=0, column=0, sticky="nsew")
@@ -91,8 +91,9 @@ class AnalysisDashboardWindow(tk.Toplevel):
             ("Tokenizer POS filter", ", ".join(self.pos_filter or [])),
         ]
         for index, (label, value) in enumerate(rows):
-            ttk.Label(frame, text=label, font=qtheme.font("bold")).grid(row=index, column=0, sticky=tk.W, pady=6)
-            ttk.Label(frame, text=str(value), wraplength=900).grid(row=index, column=1, sticky=tk.W, pady=6, padx=(12, 0))
+            ttk.Label(frame, text=label, style="CardHeading.TLabel").grid(row=index, column=0, sticky=tk.W, pady=6)
+            ttk.Label(frame, text=str(value), style="Card.TLabel", wraplength=720).grid(
+                row=index, column=1, sticky=tk.W, pady=6, padx=(12, 0))
 
     def add_term_frequency_tab(self, notebook):
         _frame, canvas = self.canvas_tab(notebook, "Term Frequency")

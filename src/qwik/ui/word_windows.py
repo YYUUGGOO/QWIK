@@ -87,6 +87,7 @@ class VocabularySearchWindow(tk.Toplevel):
             self.tree.column(column, width=widths[column], anchor=tk.E if column in {"tf", "df"} else tk.W)
         y_scroll = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=y_scroll.set)
+        qtheme.fit_column_minimums(self.tree)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 8))
         y_scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 8), pady=(0, 8))
         self.tree.bind("<Double-1>", lambda _event: self.open_kwic_for_selection("lemma"))
@@ -325,6 +326,7 @@ class CompoundCandidateWindow(tk.Toplevel):
 
         scroll = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
+        qtheme.fit_column_minimums(self.tree)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 8))
         scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 8), pady=(0, 8))
 

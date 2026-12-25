@@ -70,6 +70,7 @@ class CooccurrenceWindow(tk.Toplevel):
         """Esc, Close and the window's close button. Subclasses override this for their own cleanup."""
         self.destroy()
 
+
     def _build_ui(self, title):
         footer = qtheme.button_bar(self)
         ttk.Button(footer, text="Close", command=self.close_window).pack(side=tk.RIGHT)
@@ -102,14 +103,16 @@ class CooccurrenceWindow(tk.Toplevel):
         main = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
         main.pack(fill=tk.BOTH, expand=True, padx=qtheme.SP_SM, pady=(0, qtheme.SP_SM))
 
-        canvas_frame = ttk.Frame(main)
-        main.add(canvas_frame, weight=3)
-        self.canvas = tk.Canvas(canvas_frame, background="white")
+        # The plot gets about 68 % of the width; the table takes the rest. The sash can still be moved.
+        canvas_frame = ttk.Frame(main, style="Card.TFrame", padding=1)
+        main.add(canvas_frame, weight=7)
+        self.canvas = tk.Canvas(canvas_frame, background="white", highlightthickness=0, borderwidth=0)
         self.canvas.pack(fill=tk.BOTH, expand=True)
         self.canvas.bind("<Configure>", lambda _event: self.draw_network())
 
         table_frame = ttk.Frame(main)
-        main.add(table_frame, weight=2)
+        main.add(table_frame, weight=3)
+        qtheme.split_panes(main, 0.68)
 
         columns = ("term_a", "term_b", "score", "cooccurrences")
         self.tree = ttk.Treeview(table_frame, columns=columns, show="headings")
@@ -117,14 +120,15 @@ class CooccurrenceWindow(tk.Toplevel):
         self.tree.heading("term_b", text="Term B")
         self.tree.heading("score", text=self.metadata["metric"])
         self.tree.heading("cooccurrences", text="Co-units")
-        self.tree.column("term_a", width=180, anchor=tk.W)
-        self.tree.column("term_b", width=180, anchor=tk.W)
-        self.tree.column("score", width=80, anchor=tk.E)
-        self.tree.column("cooccurrences", width=80, anchor=tk.E)
+        self.tree.column("term_a", width=150, minwidth=90, anchor=tk.W)
+        self.tree.column("term_b", width=150, minwidth=90, anchor=tk.W)
+        self.tree.column("score", width=90, minwidth=70, anchor=tk.E)
+        self.tree.column("cooccurrences", width=90, minwidth=70, anchor=tk.E)
         self.tree.bind("<Double-1>", self.show_selected_edge_examples)
 
         scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
+        qtheme.fit_column_minimums(self.tree)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
@@ -766,6 +770,7 @@ class NodeExamplesWindow(tk.Toplevel):
         tree.column("snippet", width=540, anchor=tk.W)
         scroll = ttk.Scrollbar(self, orient=tk.VERTICAL, command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
+        qtheme.fit_column_minimums(tree)
         tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 8))
         scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 8), pady=(0, 8))
         if not examples:
@@ -807,6 +812,7 @@ class EdgeExamplesWindow(tk.Toplevel):
 
         scroll = ttk.Scrollbar(self, orient=tk.VERTICAL, command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
+        qtheme.fit_column_minimums(tree)
         tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 8))
         scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 8), pady=(0, 8))
 

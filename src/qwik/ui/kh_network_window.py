@@ -89,8 +89,9 @@ class KHNetworkWindow(CooccurrenceWindow):
         main = [child for child in self.winfo_children() if isinstance(child, ttk.PanedWindow)][0]
         info_bar = ttk.Frame(self, padding=(qtheme.SP_SM, 0, qtheme.SP_SM, 0))
         info_bar.pack(fill=tk.X, before=main)
-        self.kh_info_label = ttk.Label(info_bar, text=self._info_line(), style="Muted.TLabel")
-        self.kh_info_label.pack(side=tk.LEFT)
+        self.kh_info_label = ttk.Label(info_bar, text=self._info_line(), style="Muted.TLabel", justify=tk.LEFT)
+        self.kh_info_label.pack(side=tk.LEFT, fill=tk.X)
+        qtheme.follow_width(self.kh_info_label, info_bar, inset=2 * qtheme.SP_SM)
         bar = ttk.Frame(self, padding=(qtheme.SP_SM, 0, qtheme.SP_SM, qtheme.SP_XS))
         bar.pack(fill=tk.X, before=main)
         ttk.Label(bar, text="Colour:").pack(side=tk.LEFT, padx=(0, qtheme.SP_XS))

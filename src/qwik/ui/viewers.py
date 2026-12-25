@@ -38,7 +38,7 @@ class TextSourceViewer(tk.Toplevel):
             text=f"{self.row.get('title', '')}  |  unit {self.row.get('page', '')}  |  {self.row.get('keyword', '')}",
         ).pack(side=tk.LEFT)
 
-        text = tk.Text(self, wrap=tk.WORD)
+        text = tk.Text(self, wrap=tk.WORD, **qtheme.TEXT_OPTIONS)
         scroll = ttk.Scrollbar(self, orient=tk.VERTICAL, command=text.yview)
         text.configure(yscrollcommand=scroll.set)
         text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 8))
@@ -96,7 +96,7 @@ class PDFPageViewer(tk.Toplevel):
         pdf_frame = ttk.Frame(main)
         main.add(pdf_frame, weight=3)
 
-        self.canvas = tk.Canvas(pdf_frame, background="#f2f2f2")
+        self.canvas = tk.Canvas(pdf_frame, background="#f2f2f2", highlightthickness=0, borderwidth=0)
         y_scroll = ttk.Scrollbar(pdf_frame, orient=tk.VERTICAL, command=self.canvas.yview)
         x_scroll = ttk.Scrollbar(pdf_frame, orient=tk.HORIZONTAL, command=self.canvas.xview)
         self.canvas.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
@@ -109,18 +109,19 @@ class PDFPageViewer(tk.Toplevel):
 
         text_frame = ttk.Frame(main)
         main.add(text_frame, weight=2)
+        qtheme.split_panes(main, 0.6)
         text_toolbar = ttk.Frame(text_frame)
         text_toolbar.pack(fill=tk.X, padx=8, pady=(0, 4))
         ttk.Label(text_toolbar, text="Selectable page text").pack(side=tk.LEFT)
         ttk.Button(text_toolbar, text="Translate selection", command=self.translate_selection).pack(side=tk.RIGHT)
-        self.text = tk.Text(text_frame, height=12, width=40, wrap=tk.WORD, undo=False)
+        self.text = tk.Text(text_frame, height=12, width=40, wrap=tk.WORD, undo=False, **qtheme.TEXT_OPTIONS)
         text_scroll = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self.text.yview)
         self.text.configure(yscrollcommand=text_scroll.set)
         self.text.pack(fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 4))
         text_scroll.place(in_=self.text, relx=1.0, rely=0, relheight=1.0, anchor=tk.NE)
 
         ttk.Label(text_frame, text="Translation").pack(anchor=tk.W, padx=8)
-        self.translation_text = tk.Text(text_frame, wrap=tk.WORD, height=5, width=40)
+        self.translation_text = tk.Text(text_frame, wrap=tk.WORD, height=5, width=40, **qtheme.TEXT_OPTIONS)
         translation_scroll = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self.translation_text.yview)
         self.translation_text.configure(yscrollcommand=translation_scroll.set)
         self.translation_text.pack(fill=tk.BOTH, expand=False, padx=(8, 0), pady=(0, 8))

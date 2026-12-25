@@ -1,6 +1,8 @@
 from pathlib import Path
 import threading
 
+from qwik import tokenization
+
 import pytest
 
 from qwik.models import HeadingPath, Source, TextUnit, Token
@@ -64,29 +66,41 @@ def test_fugashi_tokenizer_uses_ipadic_and_preserves_morphology():
     assert [token.position for token in tokens] == list(range(len(tokens)))
 
 
-def test_stanford_tokenizer_adapts_tagged_socket_output_without_java():
+def test_stanford_tokenizer_adapts_tagged_socket_output_without_java(monkeypatch):
     class FakeConnection:
         def __init__(self):
-            self.calls = 0
+            self.sent = b""
+            self.replies = [b"The_DT book_NN runs_VBZ ._.\n", b""]
 
-        def sendall(self, _payload):
-            return None
+        def __enter__(self):
+            return self
 
-        def settimeout(self, _timeout):
+        def __exit__(self, *_exc):
+            return False
+
+        def sendall(self, payload):
+            self.sent += payload
+
+        def shutdown(self, _how):
             return None
 
         def recv(self, _size):
-            if self.calls:
-                return b""
-            self.calls += 1
-            return b"The_DT book_NN runs_VBZ ._.\n"
+            return self.replies.pop(0) if self.replies else b""
 
+    class FakeProcess:
+        def poll(self):
+            return None
+
+    connection = FakeConnection()
+    monkeypatch.setattr(tokenization.socket, "create_connection", lambda *_args, **_kwargs: connection)
     tokenizer = StanfordPOSTagger.__new__(StanfordPOSTagger)
     tokenizer.language = "en"
     tokenizer._lock = threading.Lock()
-    tokenizer._connection = FakeConnection()
+    tokenizer._port = 1
+    tokenizer._process = FakeProcess()
     tokens = tokenizer.tokenize("The book runs.")
 
+    assert connection.sent == b"The book runs.\n"
     assert [token.surface for token in tokens] == ["The", "book", "runs"]
     assert tokens[1].lemma == "book"
     assert tokens[1].normalized == "book"

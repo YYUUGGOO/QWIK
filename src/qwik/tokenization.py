@@ -263,7 +263,7 @@ class StanfordPOSTagger:
 
         self._lock = threading.Lock()
         self._process: subprocess.Popen[bytes] | None = None
-        self._connection: socket.socket | None = None
+        self._port: int | None = None
         self._start_server()
 
     def _start_server(self) -> None:
@@ -293,12 +293,15 @@ class StanfordPOSTagger:
                 if self._process.poll() is not None:
                     raise RuntimeError("The Stanford POS Tagger Java process exited during startup.")
                 try:
-                    self._connection = socket.create_connection(("127.0.0.1", port), timeout=0.5)
-                    self._connection.settimeout(120)
-                    LOGGER.info("Stanford POS server ready language=%s", self.language)
-                    return
+                    # Readiness probe: connect and close at once. Each request then uses its own connection.
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                        pass
                 except OSError:
                     time.sleep(0.1)
+                    continue
+                self._port = port
+                LOGGER.info("Stanford POS server ready language=%s", self.language)
+                return
             raise RuntimeError("Timed out waiting for the Stanford POS Tagger server.")
         except Exception:
             self.close()
@@ -309,15 +312,13 @@ class StanfordPOSTagger:
         if not text:
             return ()
         started = time.perf_counter()
+        request_text = _pretokenize_text(text, self.language) if self.language in STANFORD_PRETOKENIZED_LANGUAGES else str(text)
+        # One request is one line: any line break inside the text would start a second request.
+        line = " ".join(request_text.split())
+        if not line:
+            return ()
         with self._lock:
-            if self._connection is None:
-                raise RuntimeError("The Stanford POS Tagger server is not running.")
-            try:
-                request_text = _pretokenize_text(text, self.language) if self.language in STANFORD_PRETOKENIZED_LANGUAGES else str(text)
-                self._connection.sendall((request_text.replace("\n", " ") + "\n").encode("utf-8"))
-                output = self._read_response().decode("utf-8", errors="replace").strip()
-            except (OSError, UnicodeError) as exc:
-                raise RuntimeError("The Stanford POS Tagger server stopped responding.") from exc
+            output = self._request(line)
 
         tokens: list[Token] = []
         for tagged in output.split():
@@ -348,36 +349,36 @@ class StanfordPOSTagger:
         )
         return tuple(tokens)
 
-    def _read_response(self) -> bytes:
-        assert self._connection is not None
-        chunks = bytearray()
-        self._connection.settimeout(120)
-        first = self._connection.recv(65536)
-        if not first:
-            raise OSError("Stanford POS server closed the connection")
-        chunks.extend(first)
-        # MaxentTaggerServer writes a response without a line delimiter. The
-        # short idle timeout is the only framing available on this protocol;
-        # the normal request timeout remains long for slow or large pages.
-        self._connection.settimeout(0.05)
-        while True:
-            try:
-                chunk = self._connection.recv(65536)
-            except socket.timeout:
-                return bytes(chunks)
-            if not chunk:
-                return bytes(chunks)
-            chunks.extend(chunk)
+    def _request(self, line: str) -> str:
+        """Send one line on a fresh connection and read the reply up to end-of-file.
+
+        MaxentTaggerServer ends a session when its input ends, so half-closing the
+        write side marks the end of the request and the reply ends when the server
+        closes. The Java process stays alive between requests.
+        """
+        if self._port is None or self._process is None or self._process.poll() is not None:
+            raise RuntimeError("The Stanford POS Tagger server is not running.")
+        try:
+            with socket.create_connection(("127.0.0.1", self._port), timeout=120) as connection:
+                connection.sendall((line + "\n").encode("utf-8"))
+                connection.shutdown(socket.SHUT_WR)
+                chunks = bytearray()
+                while True:
+                    chunk = connection.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.extend(chunk)
+            output = bytes(chunks).decode("utf-8", errors="replace").strip()
+        except (OSError, UnicodeError) as exc:
+            raise RuntimeError("The Stanford POS Tagger server stopped responding.") from exc
+        if not output:
+            raise RuntimeError("The Stanford POS Tagger server stopped responding.")
+        return output
 
     def close(self) -> None:
-        connection, process = self._connection, self._process
-        self._connection = None
+        process = self._process
         self._process = None
-        if connection is not None:
-            try:
-                connection.close()
-            except OSError:
-                pass
+        self._port = None
         if process is not None and process.poll() is None:
             process.terminate()
             try:

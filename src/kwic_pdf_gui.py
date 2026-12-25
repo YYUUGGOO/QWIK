@@ -29,6 +29,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
+from bisect import bisect_right
 from itertools import combinations
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -879,8 +880,14 @@ def parse_variant_dictionary(text):
 def expand_variants(term, variant_dictionary):
     terms = [term]
     normalized = normalize_text(term)
-    terms.extend(variant_dictionary.get(term, []))
-    terms.extend(variant_dictionary.get(normalized, []))
+    found = list(variant_dictionary.get(term, [])) + list(variant_dictionary.get(normalized, []))
+    if not found:
+        folded = normalize_text(term).casefold()
+        for key, values in variant_dictionary.items():
+            if normalize_text(key).casefold() == folded:
+                found = values
+                break
+    terms.extend(found)
     return list(dict.fromkeys(value for value in terms if value))
 
 
@@ -939,22 +946,74 @@ def apply_join_rules_with_pos(token_pos_pairs, join_rules):
     return result
 
 
-def page_tokens(page, join_rules=None, excluded_words=None, pos_filter=None):
+def records_adjacent(text, spans, index):
+    """True when records ``index`` and ``index + 1`` are only separated by whitespace in ``text``."""
+    first, second = spans[index], spans[index + 1]
+    if first is None or second is None:
+        return True
+    return not text[first[1] : second[0]].strip()
+
+
+def _exclusion_test(excluded_words):
+    if not excluded_words:
+        return lambda token: False
+    wordlist = normalize_wordlist(excluded_words)
+    excluded = {normalize_text(word).casefold() for word in wordlist["words"]}
+    regexes = compile_wordlist_regexes(wordlist)
+    return lambda token: token in excluded or any(regex.search(token) for regex in regexes)
+
+
+def joined_token_pairs(page, join_rules=None, pos_filter=None):
+    """(token, POS) pairs for a unit, with join rules applied before POS filtering.
+
+    A rule joins only records that are neighbours in the unit's text (punctuation
+    or other dropped material between them stops the join). A joined token is kept
+    when any of its parts passes ``pos_filter`` and takes the POS of the first such part.
+    """
     records = unit_token_records(page)
-    token_pos_pairs = [
-        (record["normalized"], record["pos_kh"])
-        for record in records
-        if record_matches_pos_filter(record, pos_filter)
+    if not join_rules:
+        return [
+            (record["normalized"], record["pos_kh"])
+            for record in records
+            if record_matches_pos_filter(record, pos_filter)
+        ]
+    text = normalize_text(page.text)
+    spans = token_spans(text, records)
+    rules = [
+        (_folded_join_key(parts), joined, len(parts))
+        for parts, joined in normalize_join_rules(join_rules)
+        if parts
     ]
-    token_pos_pairs = apply_join_rules_with_pos(token_pos_pairs, join_rules or [])
-    tokens = [surface for surface, _pos in token_pos_pairs]
+    values = [normalize_text(record["normalized"]).casefold() for record in records]
+    result = []
+    index = 0
+    while index < len(records):
+        matched = False
+        for key, joined, length in rules:
+            end = index + length
+            if end > len(records) or tuple(values[index:end]) != key:
+                continue
+            if not all(records_adjacent(text, spans, position) for position in range(index, end - 1)):
+                continue
+            passing = [record for record in records[index:end] if record_matches_pos_filter(record, pos_filter)]
+            if passing:
+                result.append((joined, passing[0]["pos_kh"]))
+            index = end
+            matched = True
+            break
+        if not matched:
+            record = records[index]
+            if record_matches_pos_filter(record, pos_filter):
+                result.append((record["normalized"], record["pos_kh"]))
+            index += 1
+    return result
+
+
+def page_tokens(page, join_rules=None, excluded_words=None, pos_filter=None):
+    tokens = [surface for surface, _pos in joined_token_pairs(page, join_rules, pos_filter)]
     if excluded_words:
-        wordlist = normalize_wordlist(excluded_words)
-        excluded = {normalize_text(word).casefold() for word in wordlist["words"]}
-        regexes = compile_wordlist_regexes(wordlist)
-        tokens = [token for token in tokens if token not in excluded]
-        if regexes:
-            tokens = [token for token in tokens if not any(regex.search(token) for regex in regexes)]
+        is_excluded = _exclusion_test(excluded_words)
+        tokens = [token for token in tokens if not is_excluded(token)]
     return tokens
 
 
@@ -1190,6 +1249,107 @@ def build_page_units_from_pdf(pdf_path):
     return units
 
 
+UTF8_BOM = b"\xef\xbb\xbf"
+UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
+KANA_PATTERN = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
+HAN_PATTERN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def _unrecognised_encoding(name):
+    return ValueError(f"Could not recognise the text encoding of {name}. Save it as UTF-8 and try again.")
+
+
+def _best_strict_decode(data, codecs_and_scores):
+    """Return (text, label) for the best-scoring codec whose strict decode succeeds."""
+    best = None
+    for codec, label, score_fn, minimum in codecs_and_scores:
+        try:
+            decoded = data.decode(codec)
+        except UnicodeDecodeError:
+            continue
+        score = score_fn(decoded)
+        if score >= minimum and (best is None or score > best[0]):
+            best = (score, decoded, label)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def decode_text_file(path):
+    """Read a text file and return (text, encoding label) with newlines normalised to \\n.
+
+    Detection order: UTF-8 (with or without BOM), UTF-16 by BOM, damaged UTF-8,
+    Japanese (Shift-JIS, EUC-JP), Windows-1252 and finally GB18030 for Chinese text.
+    """
+    path = Path(path)
+    name = path.name
+    data = path.read_bytes()
+    text, label = _decode_text_bytes(data, name)
+    return text.replace("\r\n", "\n").replace("\r", "\n"), label
+
+
+def _decode_text_bytes(data, name):
+    if data.startswith(UTF16_BOMS):
+        try:
+            return data.decode("utf-16"), "UTF-16"
+        except UnicodeDecodeError as exc:
+            raise _unrecognised_encoding(name) from exc
+    # BOM-less UTF-16 is valid UTF-8 full of NULs, so NULs are refused before any UTF-8 attempt.
+    if b"\x00" in data:
+        raise _unrecognised_encoding(name)
+    if data.startswith(UTF8_BOM):
+        try:
+            return data[len(UTF8_BOM) :].decode("utf-8"), "UTF-8"
+        except UnicodeDecodeError:
+            pass
+    try:
+        return data.decode("utf-8"), "UTF-8"
+    except UnicodeDecodeError:
+        pass
+
+    body = data[len(UTF8_BOM) :] if data.startswith(UTF8_BOM) else data
+    damaged = body.decode("utf-8", errors="replace")
+    non_ascii = sum(1 for char in damaged if ord(char) > 127)
+    replacements = damaged.count("\ufffd")
+    if non_ascii and replacements / non_ascii < 0.05:
+        return damaged, "UTF-8 (damaged)"
+
+    def japanese_score(decoded):
+        non_ascii_chars = sum(1 for char in decoded if ord(char) > 127)
+        return len(KANA_PATTERN.findall(decoded)) / non_ascii_chars if non_ascii_chars else 0.0
+
+    def han_score(decoded):
+        non_ascii_chars = sum(1 for char in decoded if ord(char) > 127)
+        return len(HAN_PATTERN.findall(decoded)) / non_ascii_chars if non_ascii_chars else 0.0
+
+    japanese = _best_strict_decode(
+        body,
+        [
+            ("cp932", "Shift-JIS", japanese_score, 0.1),
+            ("euc_jp", "EUC-JP", japanese_score, 0.1),
+        ],
+    )
+    if japanese is not None:
+        return japanese
+
+    non_ascii_bytes = sum(1 for byte in body if byte > 127)
+    if body and non_ascii_bytes / len(body) < 0.30:
+        try:
+            return body.decode("cp1252"), "Windows-1252"
+        except UnicodeDecodeError:
+            return body.decode("latin-1"), "Windows-1252"
+
+    chinese = _best_strict_decode(body, [("gb18030", "GB18030", han_score, 0.5)])
+    if chinese is not None:
+        return chinese
+    # Short Western text with many accents (e.g. "école déjà") can reach the 30% mark;
+    # a strict Windows-1252 decode is still the better reading than giving up.
+    try:
+        return body.decode("cp1252"), "Windows-1252"
+    except UnicodeDecodeError:
+        raise _unrecognised_encoding(name) from None
+
+
 def normalize_txt_parse_settings(settings=None):
     merged = dict(DEFAULT_TXT_PARSE_SETTINGS)
     if settings:
@@ -1206,14 +1366,28 @@ def normalize_txt_parse_settings(settings=None):
 
 
 def heading_matches(path):
-    text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    text = decode_text_file(path)[0]
     return text, list(TAG_PATTERN.finditer(text))
+
+
+def leading_text_before_headings(text, matches):
+    """(normalised text, plain text, end offset) of the text before the first heading.
+
+    Markup in angle brackets is removed; the text is empty when nothing remains."""
+    end = matches[0].start() if matches else len(text)
+    plain = re.sub(r"<[^>]*>", " ", text[:end])
+    return normalize_text(plain), plain, end
 
 
 def txt_corpus_samples(path, settings=None, limit=5):
     settings = normalize_txt_parse_settings(settings)
     text, matches = heading_matches(path)
     samples = []
+    leading, _leading_plain, _leading_end = leading_text_before_headings(text, matches)
+    if leading:
+        samples.append({"date": "", "title": Path(path).name, "body": leading[:500]})
+    if len(samples) >= limit:
+        return samples[:limit]
     headings = {str(level): "" for level in range(1, 6)}
     current_date = ""
     current_title = Path(path).name
@@ -1260,7 +1434,7 @@ def txt_corpus_samples(path, settings=None, limit=5):
 
 def build_heading_units(path, settings=None):
     settings = normalize_txt_parse_settings(settings)
-    text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    text = decode_text_file(path)[0]
     matches = list(TAG_PATTERN.finditer(text))
     units = []
     headings = {str(level): "" for level in range(1, 6)}
@@ -1270,6 +1444,28 @@ def build_heading_units(path, settings=None):
     title_level = settings["title_tag"].lstrip("H")
     date_level = settings["date_tag"].lstrip("H")
     body_levels = {tag.lstrip("H") for tag in settings["body_tags"]}
+
+    # Text before the first heading (or the whole file when it has no headings) is kept as its own unit.
+    leading, leading_plain, leading_end = leading_text_before_headings(text, matches)
+    if leading:
+        joined, starts = join_paragraphs(re.split(r"\n\s*\n", leading_plain))
+        units.append(
+            make_text_unit(
+                path,
+                "txt",
+                "Text",
+                len(units) + 1,
+                leading,
+                page=len(units) + 1,
+                char_start=0,
+                char_end=leading_end,
+                headings={},
+                title=Path(path).name,
+                document_id=current_document_id,
+                document_date="",
+                paragraph_starts=starts if joined == leading else None,
+            )
+        )
 
     for index, match in enumerate(matches):
         level = match.group(1)
@@ -1566,42 +1762,82 @@ def kwic_row_for_token(page, records, index, keyword, context_tokens):
     }
 
 
+def _kwic_side_tokens(row, side):
+    tokens = row.get(f"{side}_tokens") or []
+    if tokens:
+        return tokens
+    # Raw text rows carry no token records: derive tokens from the context text.
+    text = row.get(side, "") or ""
+    if is_unspaced_script(text):
+        return [char for char in text if not char.isspace()]
+    return re.findall(r"\w+", text)
+
+
 def sort_kwic_rows(rows, sort_key):
     if not sort_key or sort_key == "document order":
         return rows
 
     def token_at(row, side, offset):
-        tokens = row.get(f"{side}_tokens", [])
+        tokens = _kwic_side_tokens(row, side)
         if side == "left":
-            return tokens[-offset] if len(tokens) >= offset else ""
-        return tokens[offset - 1] if len(tokens) >= offset else ""
+            return tokens[-offset].casefold() if len(tokens) >= offset else ""
+        return tokens[offset - 1].casefold() if len(tokens) >= offset else ""
 
     def key(row):
         if sort_key in {"title", "author", "keyword"}:
-            return row.get(sort_key, "")
+            return str(row.get(sort_key, "")).casefold()
         if sort_key.startswith("L") and sort_key[1:].isdigit():
             return token_at(row, "left", int(sort_key[1:]))
         if sort_key.startswith("R") and sort_key[1:].isdigit():
             return token_at(row, "right", int(sort_key[1:]))
-        return row.get(sort_key, "")
+        return str(row.get(sort_key, "")).casefold()
 
     return sorted(rows, key=key)
 
 
-def records_before(text, records, cut):
-    """Keep the leading token records whose surfaces start before offset ``cut`` in ``text``."""
-    kept = []
+def sorted_page_search(kwargs, search):
+    """Run ``search(offset, limit)``; when a sort is chosen, sort all hits before paging."""
+    sort_key = kwargs.get("kwic_sort") or "document order"
+    if sort_key == "document order":
+        return search(kwargs["offset"], kwargs["limit"])
+    rows, _has_more = search(0, None)
+    return page_of_rows(rows, sort_key, kwargs["offset"], kwargs["limit"])
+
+
+def page_of_rows(rows, sort_key, offset=0, limit=None):
+    """Sort every row first, then return one page of them and whether more follow."""
+    ordered = sort_kwic_rows(rows, sort_key)
+    if limit is None:
+        return ordered[offset:], False
+    end = offset + max(0, limit)
+    return ordered[offset:end], end < len(ordered)
+
+
+def token_spans(text, records):
+    """Locate each record's surface in ``text`` in order; None where it cannot be found."""
+    spans = []
     cursor = 0
     for record in records:
         surface = record["surface"]
         pos = text.find(surface, cursor)
         if pos == -1:
+            spans.append(None)
+            continue
+        spans.append((pos, pos + len(surface)))
+        cursor = pos + len(surface)
+    return spans
+
+
+def records_before(text, records, cut):
+    """Keep the leading token records whose surfaces start before offset ``cut`` in ``text``."""
+    kept = []
+    for record, span in zip(records, token_spans(text, records)):
+        if span is None:
             kept.append(record)
             continue
-        if pos >= cut:
+        if span[0] >= cut:
             break
         kept.append(record)
-        cursor = pos + len(surface)
     return kept
 
 
@@ -1778,6 +2014,7 @@ def grouped_documents(pages):
                 "document_id": document_id,
                 "title": result_document_title(first),
                 "author": result_document_author(first),
+                "date": getattr(first, "document_date", "") or getattr(first, "h1", ""),
                 "pages": sorted_pages,
                 "text": " ".join(page.text for page in sorted_pages),
             }
@@ -1809,14 +2046,16 @@ def script_profiles(pages):
     return rows
 
 
+def pos_profile_pairs(page, join_rules=None):
+    return joined_token_pairs(page, join_rules or [], None)
+
+
 def pos_profiles(pages, join_rules=None, excluded_words=None):
     rows = []
     for doc in grouped_documents(pages):
         counts = Counter()
         for page in doc["pages"]:
-            if page.token_pos is None:
-                page.token_pos = tokenize_text_with_pos(page.text)
-            for _surface, pos in apply_join_rules_with_pos(page.token_pos, join_rules or []):
+            for _surface, pos in pos_profile_pairs(page, join_rules):
                 counts[pos] += 1
         rows.append((doc["title"], counts))
     return rows
@@ -1836,7 +2075,15 @@ def document_term_matrix(pages, top_terms=25, pos_filter=None, excluded_words=No
     return terms, doc_counts
 
 
+YEAR_IN_DATE_PATTERN = re.compile(r"(?<!\d)(1[5-9]\d{2}|20\d{2})(?=\D|$|\d{2}(?:\d{2})?(?!\d))")
+
+
 def document_year(doc):
+    # The document's own date (e.g. 2025, 2025-01-02, 2025年, 20250102) wins over
+    # years that merely appear in the title or the opening text.
+    date_match = YEAR_IN_DATE_PATTERN.search(normalize_text(doc.get("date", "") or ""))
+    if date_match:
+        return date_match.group(1)
     text = f"{doc['title']} {doc['text'][:300]}"
     match = re.search(r"(?:19|20)\d{2}", text)
     return match.group(0) if match else "Unknown"
@@ -1892,17 +2139,27 @@ def compound_candidates(
     pair_counts = Counter()
     total_pairs = 0
     total_tokens = 0
+    is_excluded = _exclusion_test(excluded_words)
 
     for page in pages:
         tokens = page_tokens(page, join_rules=None, excluded_words=excluded_words, pos_filter=pos_filter)
-        if len(tokens) < 2:
-            unigram_counts.update(tokens)
-            total_tokens += len(tokens)
-            continue
         unigram_counts.update(tokens)
         total_tokens += len(tokens)
-        for left, right in zip(tokens, tokens[1:]):
-            if left == right:
+        # A pair must be neighbours in the unit: consecutive records, adjacent in the
+        # text, both passing the POS filter and neither excluded.
+        records = unit_token_records(page)
+        if len(records) < 2:
+            continue
+        text = normalize_text(page.text)
+        spans = token_spans(text, records)
+        for index in range(len(records) - 1):
+            first, second = records[index], records[index + 1]
+            if not (record_matches_pos_filter(first, pos_filter) and record_matches_pos_filter(second, pos_filter)):
+                continue
+            left, right = first["normalized"], second["normalized"]
+            if left == right or is_excluded(left) or is_excluded(right):
+                continue
+            if not records_adjacent(text, spans, index):
                 continue
             if not likely_compound_parts(left, right):
                 continue
@@ -2091,33 +2348,57 @@ def cooccurrence_network(
     if ignore_top_terms:
         candidate_terms = candidate_terms[max(0, int(ignore_top_terms)) :]
     candidate_set = set(candidate_terms)
-    pair_counts = Counter()
 
-    for tokens in token_sets:
-        terms = sorted(tokens.intersection(candidate_set))
-        for left, right in combinations(terms, 2):
-            pair_counts[(left, right)] += 1
+    # Pair counting works on integer ids and per-unit sorted id lists, so memory
+    # stays proportional to the candidate terms of one unit rather than to every
+    # pair in the corpus. Each left term counts its right partners (ids greater than
+    # its own) across the units it occurs in, then edges are scored immediately.
+    candidate_list = sorted(candidate_set)
+    term_ids = {term: index for index, term in enumerate(candidate_list)}
+    units_of_term = [[] for _ in candidate_list]
+    candidate_ids_by_unit = []
+    for unit_index, tokens in enumerate(token_sets):
+        ids = sorted(term_ids[term] for term in tokens if term in term_ids)
+        candidate_ids_by_unit.append(ids)
+        for term_id in ids:
+            units_of_term[term_id].append(unit_index)
+    token_sets = None
+
+    # Streaming truncation keeps only the best edges seen so far; it is applied only
+    # when top_edges is a plain non-negative number, so the final slice is unchanged.
+    streaming_cap = None
+    if isinstance(top_edges, int) and top_edges >= 0:
+        streaming_cap = max(4 * top_edges, 10000)
 
     edges = []
-    for (left, right), pair_count in pair_counts.items():
-        if pair_count < min_cooccurrences:
-            continue
-        if metric == "Euclid":
-            score = euclidean_similarity(
-                [counts.get(left, 0) for counts in token_counts],
-                [counts.get(right, 0) for counts in token_counts],
-            )
-        else:
-            score = score_cooccurrence(
-                metric,
-                pair_count,
-                len(term_units[left]),
-                len(term_units[right]),
-                unit_count,
-            )
-        if score < min_score:
-            continue
-        edges.append(CooccurrenceEdge(left, right, score, pair_count, metric))
+    for left_id, left in enumerate(candidate_list):
+        partner_counts = Counter()
+        for unit_index in units_of_term[left_id]:
+            ids = candidate_ids_by_unit[unit_index]
+            partner_counts.update(ids[bisect_right(ids, left_id) :])
+        for right_id, pair_count in partner_counts.items():
+            if pair_count < min_cooccurrences:
+                continue
+            right = candidate_list[right_id]
+            if metric == "Euclid":
+                score = euclidean_similarity(
+                    [counts.get(left, 0) for counts in token_counts],
+                    [counts.get(right, 0) for counts in token_counts],
+                )
+            else:
+                score = score_cooccurrence(
+                    metric,
+                    pair_count,
+                    len(term_units[left]),
+                    len(term_units[right]),
+                    unit_count,
+                )
+            if score < min_score:
+                continue
+            edges.append(CooccurrenceEdge(left, right, score, pair_count, metric))
+        if streaming_cap is not None and len(edges) > streaming_cap:
+            edges.sort(key=lambda edge: (edge.score, edge.count), reverse=True)
+            edges = edges[:top_edges]
 
     edges.sort(key=lambda edge: (edge.score, edge.count), reverse=True)
     edges = edges[:top_edges]
@@ -2290,9 +2571,20 @@ def search_kwic(
     if regex or match_mode == "regex":
         patterns = [re.compile(term, flags)]
     else:
-        patterns = []
-        for value in terms:
-            needle = normalize_text(value)
+        # One alternation over all variants: a position is matched once, so
+        # overlapping variants (沖縄 / 沖縄県) and case-only variants never
+        # produce duplicate hits. Longer needles come first so the longest wins.
+        alternatives = []
+        seen_needles = set()
+        needles = sorted(
+            (normalize_text(value) for value in terms),
+            key=len,
+            reverse=True,
+        )
+        for needle in needles:
+            if not needle or needle.casefold() in seen_needles:
+                continue
+            seen_needles.add(needle.casefold())
             escaped = re.escape(needle)
             if match_mode == "complete match" and not is_unspaced_script(needle):
                 escaped = rf"\b{escaped}\b"
@@ -2300,7 +2592,8 @@ def search_kwic(
                 escaped = rf"\b{escaped}"
             elif match_mode == "backward match" and not is_unspaced_script(needle):
                 escaped = rf"{escaped}\b"
-            patterns.append(re.compile(escaped, re.IGNORECASE))
+            alternatives.append(escaped)
+        patterns = [re.compile("|".join(f"(?:{item})" for item in alternatives), re.IGNORECASE)] if alternatives else []
     rows = []
     seen_matches = 0
     has_more = False
@@ -2317,7 +2610,8 @@ def search_kwic(
         references_started_by_document[document_key] = references_started
 
         searchable = normalize_text(searchable_text) if normalized else searchable_text
-        for match in sorted((match for pattern in patterns for match in pattern.finditer(searchable)), key=lambda item: item.start()):
+        matches = (match for pattern in patterns for match in pattern.finditer(searchable))
+        for match in matches:
             if seen_matches < offset:
                 seen_matches += 1
                 continue
@@ -2463,7 +2757,7 @@ def parse_bib_entry(raw_entry, source):
 
 
 def parse_bibtex_file(path):
-    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    text = decode_text_file(path)[0]
     entries = []
     index = 0
     while True:
@@ -2579,29 +2873,30 @@ def json_loads(value):
 
 
 def search_code_kwic(pages, code_name, terms, context_chars, exclude_references=False, offset=0, limit=None):
-    rows = []
-    seen = set()
-    seen_matches = 0
-    max_rows = None if limit is None else max(0, limit)
-
-    for term in terms:
-        term_rows, _has_more = search_kwic(pages, term, context_chars, exclude_references)
-        for row in term_rows:
-            dedup_key = (row["path"], row["page"], row["left"], row["keyword"], row["right"], code_name)
-            if dedup_key in seen:
-                continue
-            seen.add(dedup_key)
-            if seen_matches < offset:
-                seen_matches += 1
-                continue
-            if max_rows is not None and len(rows) >= max_rows:
-                return rows, True
-            row["code"] = code_name
-            row["search_term"] = term
-            rows.append(row)
-            seen_matches += 1
-
-    return rows, False
+    # One search over all of the code's terms, so each hit is counted once and
+    # the rows agree with code_frequencies. Rows come back in document order.
+    normalized_terms = [normalize_text(term) for term in terms]
+    normalized_terms = [term for term in normalized_terms if term]
+    if not normalized_terms:
+        return [], False
+    first = normalized_terms[0]
+    rows, has_more = search_kwic(
+        pages,
+        first,
+        context_chars,
+        exclude_references,
+        offset=offset,
+        limit=limit,
+        variant_dictionary={first: normalized_terms},
+    )
+    by_folded = {}
+    for term in normalized_terms:
+        by_folded.setdefault(term.casefold(), term)
+    for row in rows:
+        keyword = row["keyword"]
+        row["code"] = code_name
+        row["search_term"] = by_folded.get(keyword.casefold(), keyword)
+    return rows, has_more
 
 
 def code_frequencies(pages, codes, exclude_references=False):
@@ -2819,7 +3114,33 @@ def ensure_column(conn, table, column, definition):
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+PROJECT_SETTINGS_COLUMNS = {"key", "value"}
+PROJECT_PDF_PATH_COLUMNS = {"path"}
+
+
+def is_project_db(path):
+    """True when ``path`` is a QWIK project database. Opened read-only, so nothing is written."""
+    try:
+        conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return False
+    try:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not {"settings", "pdf_paths", "codes"} <= tables:
+            return False
+        settings_columns = {row[1] for row in conn.execute("PRAGMA table_info(settings)")}
+        pdf_columns = {row[1] for row in conn.execute("PRAGMA table_info(pdf_paths)")}
+        return PROJECT_SETTINGS_COLUMNS <= settings_columns and PROJECT_PDF_PATH_COLUMNS <= pdf_columns
+    except sqlite3.DatabaseError:
+        return False
+    finally:
+        conn.close()
+
+
 def save_project_db(path, data):
+    path = Path(path)
+    if path.exists() and path.stat().st_size > 0 and not is_project_db(path):
+        raise ValueError(f"{path.name} is not a QWIK project; choose another file name.")
     with sqlite3.connect(path) as conn:
         init_project_db(conn)
         conn.execute("DELETE FROM settings")
@@ -3024,6 +3345,11 @@ def save_project_db(path, data):
 
 
 def load_project_db(path):
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Project file not found: {path}")
+    if not is_project_db(path):
+        raise ValueError("This file is not a QWIK project.")
     with sqlite3.connect(path) as conn:
         init_project_db(conn)
         settings = dict(conn.execute("SELECT key, value FROM settings"))
@@ -3743,6 +4069,7 @@ class KWICApp(tk.Tk):
         self.status_var.set(status)
 
     def save_project(self):
+        previous_project_path = self.project_path
         if self.project_path is None:
             project_file = filedialog.asksaveasfilename(
                 title="Save KWIC project",
@@ -3811,6 +4138,7 @@ class KWICApp(tk.Tk):
         try:
             save_project_db(self.project_path, data)
         except Exception as exc:
+            self.project_path = previous_project_path
             messagebox.showerror("Save project failed", str(exc))
             return
 
@@ -4013,6 +4341,7 @@ class KWICApp(tk.Tk):
 
         worker_count = min(4, len(pdf_paths))
         futures = {}
+        encoding_notes = []
         LOGGER.info("Starting indexing sources=%d process_workers=%d", len(pdf_paths), worker_count)
 
         try:
@@ -4036,6 +4365,10 @@ class KWICApp(tk.Tk):
                         elif not pdf_pages:
                             errors.append(f"{path.name}: no XML-like H1-H5 documents found.")
                         pages.extend(pdf_pages)
+                        if path.suffix.casefold() == ".txt":
+                            label = decode_text_file(path)[1]
+                            if label != "UTF-8":
+                                encoding_notes.append(f"{path.name} ({label})")
                     except Exception as exc:
                         LOGGER.exception("Indexing failed path=%s", path)
                         errors.append(f"{path.name}: {exc}")
@@ -4050,7 +4383,7 @@ class KWICApp(tk.Tk):
             len(errors),
             time.perf_counter() - started,
         )
-        self.events.put(("indexed", pages, errors, generation))
+        self.events.put(("indexed", pages, errors, generation, encoding_notes))
 
     def run_search(self):
         if not self.pages:
@@ -4148,41 +4481,48 @@ class KWICApp(tk.Tk):
                     exclude_references=kwargs["exclude_references"],
                 )
             elif kwargs["context_mode"] == "Sentence":
-                rows, has_more = sentence_kwic(
-                    search_pages,
-                    kwargs["term"],
-                    regex=kwargs["kwic_mode"] == "Regex",
-                    normalized=kwargs["kwic_mode"] == "Normalized",
-                    offset=kwargs["offset"],
-                    limit=kwargs["limit"],
-                    variant_dictionary=kwargs["variant_dictionary"],
-                    exclude_references=kwargs["exclude_references"],
+                rows, has_more = sorted_page_search(
+                    kwargs,
+                    lambda offset, limit: sentence_kwic(
+                        search_pages,
+                        kwargs["term"],
+                        regex=kwargs["kwic_mode"] == "Regex",
+                        normalized=kwargs["kwic_mode"] == "Normalized",
+                        offset=offset,
+                        limit=limit,
+                        variant_dictionary=kwargs["variant_dictionary"],
+                        exclude_references=kwargs["exclude_references"],
+                    ),
                 )
-                rows = sort_kwic_rows(rows, kwargs["kwic_sort"])
             else:
-                rows, has_more = search_kwic(
-                    search_pages,
-                    kwargs["term"],
-                    context_chars,
-                    kwargs["exclude_references"],
-                    offset=kwargs["offset"],
-                    limit=kwargs["limit"],
-                    regex=kwargs["kwic_mode"] == "Regex",
-                    normalized=kwargs["kwic_mode"] == "Normalized",
-                    variant_dictionary=kwargs["variant_dictionary"],
-                    match_mode=kwargs["kwic_match_mode"],
+                rows, has_more = sorted_page_search(
+                    kwargs,
+                    lambda offset, limit: search_kwic(
+                        search_pages,
+                        kwargs["term"],
+                        context_chars,
+                        kwargs["exclude_references"],
+                        offset=offset,
+                        limit=limit,
+                        regex=kwargs["kwic_mode"] == "Regex",
+                        normalized=kwargs["kwic_mode"] == "Normalized",
+                        variant_dictionary=kwargs["variant_dictionary"],
+                        match_mode=kwargs["kwic_match_mode"],
+                    ),
                 )
-                rows = sort_kwic_rows(rows, kwargs["kwic_sort"])
             return rows, has_more, repr(kwargs["term"])
         code_name = kwargs["code_name"]
-        rows, has_more = search_code_kwic(
-            search_pages,
-            code_name,
-            self.codes[code_name],
-            context_chars,
-            kwargs["exclude_references"],
-            offset=kwargs["offset"],
-            limit=kwargs["limit"],
+        rows, has_more = sorted_page_search(
+            kwargs,
+            lambda offset, limit: search_code_kwic(
+                search_pages,
+                code_name,
+                self.codes[code_name],
+                context_chars,
+                kwargs["exclude_references"],
+                offset=offset,
+                limit=limit,
+            ),
         )
         return rows, has_more, f"code {code_name!r}"
 
@@ -5026,9 +5366,12 @@ class KWICApp(tk.Tk):
                     self.apply_bib_matches()
                     self.apply_metadata_overrides()
                     errors = event[2]
+                    encoding_notes = event[4] if len(event) > 4 else []
                     self.indexing = False
                     self.stop_busy()
                     status = f"Indexed {len(self.pdf_paths)} sources, {len(self.pages)} text units."
+                    if encoding_notes:
+                        status += " Not UTF-8, please check: " + ", ".join(encoding_notes) + "."
                     if errors:
                         status += f" Errors: {len(errors)}"
                         messagebox.showwarning("Indexing errors", "\n".join(errors[:20]))
@@ -5961,6 +6304,8 @@ class TXTImportSettingsWindow(tk.Toplevel):
         top = ttk.Frame(self, padding=10)
         top.pack(fill=tk.X)
         ttk.Label(top, text=f"{len(self.paths)} TXT file(s) selected").pack(side=tk.LEFT)
+        self.encoding_var = tk.StringVar(value="")
+        ttk.Label(top, textvariable=self.encoding_var, foreground="#555555").pack(side=tk.LEFT, padx=(16, 0))
 
         controls = ttk.Frame(self, padding=(10, 0, 10, 8))
         controls.pack(fill=tk.X)
@@ -6036,10 +6381,13 @@ class TXTImportSettingsWindow(tk.Toplevel):
         path = self.paths[0]
         try:
             samples = txt_corpus_samples(path, self.settings(), limit=8)
-            raw = Path(path).read_text(encoding="utf-8-sig", errors="replace")[:4000]
+            raw_text_value, encoding_label = decode_text_file(path)
+            raw = raw_text_value[:4000]
         except Exception as exc:
             samples = [{"date": "", "title": "Parse failed", "body": str(exc)}]
             raw = ""
+            encoding_label = "unknown"
+        self.encoding_var.set(f"Detected encoding: {encoding_label}")
         for sample in samples:
             self.sample_tree.insert("", tk.END, values=(sample["date"], sample["title"], sample["body"]))
         self.raw_text.delete("1.0", tk.END)
@@ -6945,9 +7293,17 @@ class CooccurrenceWindow(tk.Toplevel):
         rgb = tuple(round(a + (b - a) * value) for a, b in zip(low_rgb, high_rgb))
         return "#%02x%02x%02x" % rgb
 
+    _network_note = ""
+
+    def _note_network_fallback(self, message):
+        # Runs in worker threads as well: only log and store the text, no Tk calls.
+        LOGGER.warning("Network colours or layout: %s", message)
+        self._network_note = message
+
     def community_memberships(self, nodes, edges):
         graph = self.graph(edges)
         if nx is None:
+            self._note_network_fallback("networkx is not installed; showing connected groups instead")
             groups = []
             unseen = set(nodes)
             while unseen:
@@ -6973,7 +7329,8 @@ class CooccurrenceWindow(tk.Toplevel):
                 generator = nx.algorithms.community.girvan_newman(graph)
                 return [set(group) for group in next(generator)]
             return [set(group) for group in nx.algorithms.community.greedy_modularity_communities(graph, weight="weight")]
-        except Exception:
+        except Exception as exc:
+            self._note_network_fallback(f"community detection failed ({exc}); showing connected groups instead")
             return [set(group) for group in nx.connected_components(graph)]
 
     def node_colors(self, nodes, edges):
@@ -6984,6 +7341,8 @@ class CooccurrenceWindow(tk.Toplevel):
             "Degree centrality": "degree",
             "Eigenvector centrality": "eigenvector",
         }
+        if self.color_mode in centrality_modes and nx is None:
+            self._note_network_fallback("networkx is not installed; centrality colours are unavailable")
         if self.color_mode in centrality_modes and nx is not None:
             graph = self.graph(edges)
             try:
@@ -6998,8 +7357,8 @@ class CooccurrenceWindow(tk.Toplevel):
                     node: self._blend_color(values.get(node, 0.0) / maximum if maximum else 0.0)
                     for node in nodes
                 }
-            except Exception:
-                pass
+            except Exception as exc:
+                self._note_network_fallback(f"centrality colours failed ({exc}); nodes shown without them")
 
         colors = {}
         if self.color_mode in {"Modularity communities", "Random-walk communities", "Betweenness communities"}:
@@ -7035,9 +7394,11 @@ class CooccurrenceWindow(tk.Toplevel):
                     y_norm = 0.5 if max_y == min_y else (y - min_y) / (max_y - min_y)
                     positions[node] = (pad + x_norm * (width - 2 * pad), pad + y_norm * (height - 2 * pad))
                 return self.relax_positions(positions, width, height, pad)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._note_network_fallback(f"layout with networkx failed ({exc}); using a circular layout")
 
+        if nx is None and edges:
+            self._note_network_fallback("networkx is not installed; using a circular layout")
         center_x = width / 2
         center_y = height / 2
         radius = min(width, height) * 0.38
@@ -7110,6 +7471,7 @@ class CooccurrenceWindow(tk.Toplevel):
 
     def _prepare_network_draw(self, generation, edges, nodes, width, height):
         started = time.perf_counter()
+        self._network_note = ""
         try:
             node_colors = self.node_colors(nodes, edges)
             positions = self.layout_positions(nodes, edges, width, height)
@@ -7201,6 +7563,11 @@ class CooccurrenceWindow(tk.Toplevel):
     ):
         self.canvas.delete("all")
         self.node_item_ids = {}
+        if self._network_note:
+            canvas_height = max(self.canvas.winfo_height(), 500)
+            self.canvas.create_text(
+                12, canvas_height - 12, anchor=tk.SW, text=self._network_note, fill="#7f0000"
+            )
         if not edges:
             self.canvas.create_text(20, 20, anchor=tk.NW, text="No co-occurrences found.")
             return

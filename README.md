@@ -10,7 +10,7 @@ QWIK supports macOS and Windows. It uses Python’s Tkinter desktop UI and PyMuP
 
 ## Default installation and features
 
-The normal installation includes the core QWIK GUI and these runtime dependencies: PyMuPDF and fugashi/ipadic. The Stanford POS Tagger is a separate Java runtime bundle downloaded from its **Stanford POS Models** window.
+The normal installation includes the core QWIK GUI and these runtime dependencies: PyMuPDF, fugashi/ipadic, jieba, networkx and numpy. The Stanford POS Tagger is a separate Java runtime bundle downloaded from its **Stanford POS Models** window.
 
 The default GUI provides:
 
@@ -130,6 +130,12 @@ tag, title tag, and body tags. The defaults are `H1` for date, `H2` for title,
 and `H2`–`H5` for body content. To treat each article in the hierarchy above
 as a document, select `H1` as the date tag, `H3` as the title tag, and include
 `H3` (and any deeper levels) as body tags.
+
+UTF-8 is recommended for TXT files. QWIK also detects Shift-JIS, EUC-JP, UTF-16,
+Windows-1252 and GB18030 files, and shows the detected encoding in the import
+window; files that are not UTF-8 are listed in the indexing status so you can
+check them. Text before the first heading is kept as its own unit, titled with
+the file name, rather than being dropped.
 
 ## Local user data
 

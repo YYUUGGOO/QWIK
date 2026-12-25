@@ -70,6 +70,7 @@ class StubApp:
         self.project_path = None
         self.codebook_path = None
         self.codes = {}
+        self.codebook_format = "list"
         self.bibtex_path = None
         self.bib_entries = []
         self.bib_matches = {}

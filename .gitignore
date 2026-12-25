@@ -103,3 +103,6 @@ tmp/
 
 # Original research and other local-only material
 original research/
+
+# Licence notices must be committed
+!LICENSES/*.txt

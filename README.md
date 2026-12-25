@@ -137,6 +137,163 @@ window; files that are not UTF-8 are listed in the indexing status so you can
 check them. Text before the first heading is kept as its own unit, titled with
 the file name, rather than being dropped.
 
+## Coding rules
+
+QWIK reads two codebook formats. The word-list format (`# name` or `* name` headers, comma-separated terms) is unchanged. The **rules** format follows KH Coder: a code is a condition that is evaluated against each unit of text, so one code can say "友人 or 友達" (either word), "near 先生", or "in the second chapter". The rules format is derived from KH Coder (GPL version 2 or later); QWIK is GPL-3.0-or-later.
+
+### File format
+
+```
+# comments start with # at the start of a line
+*Friends
+友人 or 友達
+*Named place
+'New York' | 東京-->地名
+*Not guilty
+! 有罪
+```
+
+- `*Name` (or the full-width `＊Name`) starts a code. Names may contain spaces. Codes keep the order of the file, and the first code is selected.
+- The lines after a `*` line, up to the next `*` line, are joined with spaces to make one condition. Blank lines are ignored.
+- A file with a `*` line is read as rules when it contains rule notation (below), or when it has no commas and no code spans several lines. Otherwise it is read as a word list.
+- Save the file as UTF-8 or Shift-JIS (KH Coder's usual encoding). A Shift-JIS file without any kana can be detected as GB18030; QWIK then tries strict Shift-JIS, unless the tokenizer language is Chinese. The status line shows the encoding when it is not UTF-8.
+
+### Notation
+
+Examples are made up. Words are matched by lemma, ignoring case, so write English words as they appear in the text (QWIK's Stanford path does not lemmatise).
+
+| Notation | Meaning | Example |
+|---|---|---|
+| `word` | number of usable tokens with this lemma | `ferry` |
+| `word-->POS` | the same, with this POS | `旅行-->サ変名詞` |
+| `word->Conj` | the same, with this conjugation form | `書く->連用形` |
+| `word=>Surface` | the same, with this exact surface form (case-sensitive) | `書く=>書い` |
+| `a+b` | phrase: number of starts where `b` directly follows `a` (overlapping starts count; punctuation between them breaks it) | `東京+駅` |
+| `near(a-b-c)[n]` | number of starts from which all members are found, in any order, each within `n` tokens of the last newly found member; default n = 10, `[0]` no limit | `near(友人-友達)[15]` |
+| `seq(a-b-c)[n]` | the same in this order, greedy (the first occurrence of the next member is taken) | `seq(卒業-論文)[3]` |
+| `[b]`, `[d]` | members must share a sentence (`[b]`) or a paragraph (`[d]`); add a number, or `0` for no distance limit | `near(a-b)[b0]` |
+| `'text'`, `‘text’` | number of sentences that contain the string (case-insensitive; it never spans two sentences; in Japanese text a space matches any whitespace) | `'New York'` |
+| `<*Code name>` or `<＊Code name>` | 1 when that code applies, otherwise 0 (also when its result is NULL) | `<*Places>` |
+| `<>Heading1-->Introduction` | 1 when a variable equals the value; an unquoted value is one word | `<>Title-->Lost` |
+| `"<>Heading1->Chapter I"` | the whole variable condition in quotes, for a value with spaces | `"<>Heading1->Chapter I"` |
+| `No.`, `lw`, `lc` | unit number, number of tokens, number of characters | `lw >= 3` |
+| `"and"`, `"or"` | a word that would otherwise be an operator | `"not"` |
+| `\|`, `or` / `&`, `and` / `!`, `not` | OR, AND, NOT (`and not` = `&!`, `or not` = `\|!`) | `友人 or 友達`, `! 先生` |
+| `+ - * /`, `> < >= <= ==` | arithmetic and comparison (1 or 0) | `lw / 2 > 5` |
+| `( )` | grouping | `(友人 or 友達) & ! 先生` |
+
+Precedence, high to low: a bare `!`, `* /`, `+ -`, comparisons, `not` (and `&!`, `|!`), `and`, `or`. This is KH Coder's order, because KH Coder passes the condition to MySQL. `! mail >= 2` is `(! mail) >= 2`, while `not mail >= 2` is `not (mail >= 2)`. Operators are left-associative. Use spaces around operators: `mail >= 2`, not `mail>=2`. A word that really contains `| & < > =` must be in double quotes, such as `"R&D"`; an unquoted word with one of these is an error.
+
+A variable value without quotes is one word, so a value with spaces needs the whole condition in double quotes, `"<>Heading1->Chapter I"`.
+
+`lw` and `lc` count tokens and characters. `lw` counts every token that is not on the exclude list, punctuation included (each punctuation character counts, before the first token and after the last one too). `lc` counts the characters of those tokens; whitespace is not counted. Positions for `near`, `seq` and `+` count punctuation as well, so `東京。駅` is not a phrase match for `東京+駅`.
+
+Division by zero gives NULL, as in SQL: comparisons and arithmetic with NULL give NULL, `NULL and 0` is 0, `NULL or 1` is 1, and otherwise NULL. A code whose result is NULL does not apply.
+
+Use half-width operators. A full-width `｜`, `＆`, `！`, `（`, `）`, `＋` or `＞` is reported as an error.
+
+### Which words are used
+
+As in KH Coder, a token whose POS is `その他` (`OTHER`) is not used in word, POS, phrase, `near` or `seq` conditions. Every IPADIC class that is not in KH Coder's table is `その他`: 助詞 (all particles), 助動詞 (other than `ない`, `まい`, `ぬ`, `ん`), 接続詞, 連体詞, 接頭詞, 代名詞, 数, 接尾, 非自立 and 記号. Words on the exclude list are not used either. Such tokens still take their positions, so they break phrases and count in `near` distances. The POS part applies to IPADIC and Penn-tagged tokens; jieba tokens have no POS table. `否定助動詞` (such as `ない`) is used. Joined words (join rules) are `タグ` and are always used unless they are excluded, so `word-->タグ` matches them.
+
+When a rule word occurs in the analysed text only as tokens that are not used, Code Frequency and Code KWIC say so in the status line, for example `Not counted, as in KH Coder: これ (function words or excluded)`. At most five words are listed.
+
+POS names follow KH Coder: `名詞`, `サ変名詞`, `動詞B`, `形容詞（非自立）`, `否定助動詞`, `タグ`, and so on (地名, 人名, 組織名, 固有名詞, 形容動詞, ナイ形容, 名詞B, 名詞C, 副詞可能, 未知語, 感動詞, 動詞, 形容詞, 形容詞B, 副詞, 副詞B), plus the English names `Noun`, `Verb`, `ProperNoun`, `Adj`, `Adv`. `名詞` matches only ordinary nouns, not サ変名詞. `その他` is the name of every other class.
+
+Code Frequency lists the codes in codebook order, with a percentage of two decimals (the CSV has the number only), a `#no code` row and an `N of units` row. Code KWIC shows one row per match, and one context-only row for a code that applies without a positive match, such as `! 有罪`.
+
+### Known differences
+
+- Headings are not counted as sentences or as words in QWIK. KH Coder counts them.
+- English words must be written as they appear, because QWIK's Stanford path does not lemmatise.
+- A unit is what the Unit setting selects (Page, Sentence, Paragraph, and so on). Code KWIC works on the whole corpus at that unit, while Code Frequency also follows the analysis scope.
+- Variables come from the source only: `Heading1`-`Heading5`, `Title`, `Author`, `Date` and `Filename`. Imported variables are not available yet.
+- A phrase does not continue into the next unit. KH Coder's phrase check follows token ids across sentence boundaries.
+- In the rules format a line starting with `#` is a comment. In the word-list format `# name` starts a code.
+
+## KH Coder co-occurrence network
+
+Analysis > Co-occurrence Network opens a settings window that follows KH Coder's
+"Co-occurrence Network" dialog: the same units, word selection, coefficients and
+drawing options, with KH Coder's defaults. The older QWIK network is still
+available from the button "QWIK's own network…".
+
+What is the same as KH Coder:
+
+- Units: Sentence, Paragraph, H1 to H5, Page and Document. Japanese sentences
+  end after 。 and at line ends only; ！ and ？ do not split. Paragraphs are lines,
+  but a heading is in no paragraph, and neither is text after a heading on the
+  heading's own line (KH Coder gives both dan 0). A heading is its own sentence.
+  Heading text is counted once, in the unit it belongs to.
+- Join rules act as KH Coder's forced words: a Japanese rule whose joined text is
+  its parts written together is cut out of the text first, longest word first.
+  The exclude list acts as KH Coder's ignored words, and like KH Coder it matches
+  the base form: excluding 行く also excludes 行っ, and excluding 行っ does not.
+- Words: Min./Max. TF count the word in the whole text, headings included, as KH
+  Coder's word count does; DF counts the units. Min./Max. TF and DF, the part-of-speech list and its defaults, and the
+  default Min. TF (75 Japanese words, 120 otherwise, at least 2). Words on the
+  exclude list are never used. Unknown Japanese words (未知語) are typed the way
+  MeCab's unknown-word setting types them.
+- Edges: Jaccard, Dice, Simpson, Cosine and Euclid coefficients; words - words,
+  words - variables and headings; Top N or coefficient threshold.
+- Network: communities (betweenness, random walks, modularity), centrality
+  (betweenness, degree, eigenvector), the minimum spanning tree, and the picture
+  as KH Coder draws it: word sizes by frequency, Subgraph/Centrality/Correlation
+  colours, dotted lines between subgraphs, coefficient and frequency legends with
+  the same breaks.
+- Avoid overlap is KH Coder's label step: it moves the nodes (wordlayout), with
+  the same start angles. On KH Coder's saved network (32 words) the positions
+  are the saved ones.
+- Exports (CSV, GraphML, Pajek, HTML) contain the edges that are drawn.
+
+### Word splitting from a KH Coder project
+
+Word splitting can also come from KH Coder itself. In the settings window choose
+"KH Coder project file" under "Word splitting", then "Choose…". The file is the
+word-splitting file of the KH Coder project, `config/khcN/khcN_ch.txt` inside the
+project folder (N is the project number). KH Coder writes it in UTF-8, Shift-JIS
+or EUC-JP, one token per line, with `EOS` after each text line.
+
+With that file the network uses KH Coder's own words, POS names, unknown words
+(未知語) and forced words, and the units follow KH Coder's rules for lines,
+sentences and headings. QWIK's tagger is not used, so the words, the co-occurrence
+matrix and the layout are those of the KH Coder network. Checked against a saved
+KH Coder network: the same words in the same order, the same document lengths and
+the saved node positions.
+
+In this mode:
+
+- Ignored words must be on QWIK's exclude list; the file does not contain KH
+  Coder's ignored-word list. The list is matched on the base form, as in KH Coder.
+- Join rules do not apply, because the forced words are already in the file.
+- The analysis level is disabled: the file is the whole text.
+- Examples for a node or an edge come from the text of the units in the file, not
+  from the indexed sources, so they show no page numbers.
+- A file that changes after it was chosen is refused; choose it again.
+
+Limits:
+
+- Random sampling of documents is not supported.
+- Imported variables are not supported; only variables that QWIK has (headings,
+  title, author, date).
+- ChaSen, MeCab with other dictionaries, Stanford and other tokenizers can count
+  words differently from KH Coder.
+- The picture is drawn with Tk, not ggplot2. Edges show through transparent
+  discs in KH Coder but not here, and the Japanese font is the one installed on
+  the computer, so glyph shapes differ. On KH Coder's saved network the four
+  node centres checked are within 1 px of the saved picture.
+- The margins around the picture are calibrated to KH Coder's saved picture
+  rather than derived from ggplot2's layout, and the word-label size factor (1.28)
+  is measured from that picture. Degree colours for two-mode networks and the
+  default colour of variable networks are not checked against KH Coder.
+- In some networks (often ones with separate parts or a symmetric structure)
+  several starting positions for the layout are equally valid, and QWIK may not
+  pick the same one as KH Coder. The picture can then be arranged differently
+  although the words, edges, coefficients and groups are the same.
+- Document-level counts follow QWIK's text files: each source file is one
+  document, and text under H1 is only kept when the TXT heading settings include
+  H1 in the body tags.
+
 ## Local user data
 
 Source PDFs and TXT corpora, project databases, BibTeX files, reports, CSV/GraphML exports, annotated PDFs, caches, downloaded model files, and other generated outputs are local user data. They may contain private or copyrighted research material and are intentionally excluded from the public repository by `.gitignore`. Keep backups of anything you need; ignored files are not versioned or published by this project.
@@ -147,7 +304,7 @@ Please read [the contribution guide](.github/CONTRIBUTING.md) before opening a p
 
 ## License
 
-QWIK is released under the [MIT License](LICENSE).
+QWIK is free software under the [GNU General Public License](LICENSE), version 3 or (at your option) any later version. It includes code derived from KH Coder. See [NOTICE.md](NOTICE.md) for KH Coder's copyright, the earlier MIT-licensed code and PyMuPDF's own licence.
 
 ## Acknowledgments
 

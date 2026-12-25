@@ -153,13 +153,25 @@ class FugashiTokenizer:
                 "Install them with: uv sync"
             ) from exc
 
-        try:
-            self._tagger = GenericTagger(ipadic.MECAB_ARGS)
-        except Exception as exc:
-            raise RuntimeError(
-                "Could not initialize fugashi with the bundled IPADIC dictionary. "
-                "Check that fugashi and ipadic are installed."
-            ) from exc
+        self._GenericTagger = GenericTagger
+        self._mecab_args = ipadic.MECAB_ARGS
+        # MeCab's tagger is not thread-safe: each thread gets its own (see _tagger).
+        self._local = threading.local()
+        _ = self._tagger  # build the calling thread's tagger now so setup errors surface here
+
+    @property
+    def _tagger(self):
+        tagger = getattr(self._local, "tagger", None)
+        if tagger is None:
+            try:
+                tagger = self._GenericTagger(self._mecab_args)
+            except Exception as exc:
+                raise RuntimeError(
+                    "Could not initialize fugashi with the bundled IPADIC dictionary. "
+                    "Check that fugashi and ipadic are installed."
+                ) from exc
+            self._local.tagger = tagger
+        return tagger
 
     def tokenize(self, text: str) -> tuple[Token, ...]:
         """Return fugashi tokens, retaining POS and inflection metadata."""

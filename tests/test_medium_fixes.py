@@ -100,7 +100,7 @@ def run_search(app, mode, kwargs):
 
 
 def _stub_app(pages, codes=None):
-    return types.SimpleNamespace(pages=pages, codes=codes or {})
+    return types.SimpleNamespace(pages=pages, codes=codes or {}, codebook_format="list")
 
 
 def _search_settings(**overrides):

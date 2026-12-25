@@ -30,7 +30,7 @@ uv sync --extra semantic
 ```
 
 The Stanford POS Tagger requires Java 8 or newer. Use the **Stanford POS
-Models** button inside QWIK to download its approximately 75 MB model bundle.
+models…** button (Words page) inside QWIK to download its approximately 75 MB model bundle.
 The application keeps a local Java tagger server alive and reuses it across
 text units, so the model is loaded only once. Japanese projects should
 continue using fugashi/IPADIC. Stanford’s current bundle provides trained
@@ -101,7 +101,17 @@ On Windows PowerShell, the same command is:
 uv run qwik
 ```
 
-Use **New Project** or **Open Project**, add PDF/TXT sources, select **Index Sources**, and then use the Analysis tab. The command starts the Tkinter GUI; it does not start a web server.
+QWIK opens on the **Sources** page. Use **File > New project** or **File > Open project…** (Cmd/Ctrl+N, Cmd/Ctrl+O), add PDF, text-corpus or folder sources with **Add…**, and select **Index sources**. Then work through the sidebar pages in order:
+
+1. **Sources**: index sources, remove all, and load BibTeX, metadata and Crossref details.
+2. **Words**: choose the tokenizer and language, load join words, exclude words and variants, run pre-processing, find compounds and search words.
+3. **Concordance (KWIC)**: type a term, choose the match mode, context and unit, search, and page through the hits. Export CSV saves them.
+4. **Codes**: load a codebook, then show a code in the concordance or count its frequency.
+5. **Analysis**: term frequency, co-occurrence networks (QWIK and KH Coder compatible), collocates, subcorpus keywords and the analysis dashboard.
+
+Controls that cannot work yet are disabled, and the reason is written next to them and in their tooltip. The sidebar entries, the **View** menu and Cmd/Ctrl+1 to 5 switch pages; Cmd/Ctrl+F goes to the search field. The status bar at the bottom shows the result of the last action and a progress bar while work is running. The window opens at 1280 x 820 and works at 1024 x 640.
+
+The command starts the Tkinter GUI; it does not start a web server.
 
 ## TXT corpus structure
 
@@ -213,10 +223,11 @@ Code Frequency lists the codes in codebook order, with a percentage of two decim
 
 ## KH Coder co-occurrence network
 
-Analysis > Co-occurrence Network opens a settings window that follows KH Coder's
+Analysis > Co-occurrence network (KH Coder compatible) opens a settings window that follows KH Coder's
 "Co-occurrence Network" dialog: the same units, word selection, coefficients and
-drawing options, with KH Coder's defaults. The older QWIK network is still
-available from the button "QWIK's own network…".
+drawing options, with KH Coder's defaults. It works from a KH Coder file without
+indexed sources. The QWIK network is opened from Analysis > Co-occurrence network (QWIK)
+(also reachable from its settings window's "QWIK's own network…" button).
 
 What is the same as KH Coder:
 
@@ -293,6 +304,13 @@ Limits:
 - Document-level counts follow QWIK's text files: each source file is one
   document, and text under H1 is only kept when the TXT heading settings include
   H1 in the body tags.
+
+## Windows and dialogs
+
+- **Esc** closes every window and dialog. Settings dialogs run their main action on **Return** (for example "Show frequency" or "Create network"); Return does nothing inside a multi-line text box.
+- Result windows put their exports under one **Export…** menu, or under separate buttons when there are two. **Close** is in the footer of every window.
+- Windows are sized to the screen, not to the main window: large plots (co-occurrence, KH Coder network, dashboard, PDF page) open at their preferred size and shrink on small screens. Content that does not fit scrolls with the mouse wheel over it.
+- Before **New project**, **Open project**, **Remove all sources** or **Quit** discards work, QWIK asks "Discard the current project?" (default **No**) and says what would be lost. Nothing is asked when the project is saved or unchanged.
 
 ## Local user data
 

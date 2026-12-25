@@ -194,6 +194,10 @@ class StubApp:
 
 
 for _name in (
+    "refresh_action_states",
+    "_need_flags",
+    "_state_fingerprint",
+    "show_page",
     "apply_metadata_overrides",
     "_metadata_override_for",
     "apply_bib_matches",

@@ -26,6 +26,10 @@ NUMERIC_VARS = {
 }
 
 BOUND_METHODS = [
+    "refresh_action_states",
+    "_need_flags",
+    "_state_fingerprint",
+    "show_page",
     "new_project",
     "open_project",
     "save_project",

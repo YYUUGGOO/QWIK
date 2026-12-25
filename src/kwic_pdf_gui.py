@@ -93,6 +93,7 @@ except ImportError:
     stanford_tagger_home = None
 
 from qwik import coding as qcoding
+from qwik import theme as qtheme
 from qwik import khdraw as qkhdraw
 from qwik import khlabels as qkhlabels
 from qwik import khmorph as qkhmorph
@@ -3845,11 +3846,22 @@ def load_project_db(path):
     }
 
 
+APP_VERSION = "0.1.0"
+# Main-window pages in sidebar order: (key, label).
+MAIN_PAGES = (
+    ("sources", "Sources"),
+    ("words", "Words"),
+    ("concordance", "Concordance"),
+    ("codes", "Codes"),
+    ("analysis", "Analysis"),
+)
+
+
 class KWICApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("QWIK")
-        self.geometry("1750x720")
+        self.fonts = qtheme.apply_theme(self)
 
         self.pdf_paths = []
         self.missing_paths = []
@@ -3897,180 +3909,68 @@ class KWICApp(tk.Tk):
         self.after(100, self._process_events)
 
     def _build_ui(self):
-        notebook = ttk.Notebook(self)
-        notebook.pack(fill=tk.BOTH, expand=True)
+        """Main window: menu bar, sidebar with one entry per page, the pages, and a status bar.
 
-        prep_tab = ttk.Frame(notebook)
-        analysis_tab = ttk.Frame(notebook)
-        notebook.add(prep_tab, text="File Prep & Metadata")
-        notebook.add(analysis_tab, text="Analysis")
-
-        top = ttk.Frame(prep_tab, padding=10)
-        top.pack(fill=tk.X)
-
-        ttk.Button(top, text="New Project", command=self.new_project).pack(side=tk.LEFT)
-        ttk.Button(top, text="Open Project", command=self.open_project).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(top, text="Save Project", command=self.save_project).pack(side=tk.LEFT, padx=(6, 12))
-
-        ttk.Button(top, text="Add PDFs", command=self.add_pdfs).pack(side=tk.LEFT)
-        ttk.Button(top, text="Add TXT", command=self.add_txt_corpus).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(top, text="Add Folder", command=self.add_folder).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(top, text="Clear", command=self.clear_index).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(top, text="Index Sources", command=self.index_pdfs).pack(side=tk.LEFT, padx=(6, 12))
-
-        ttk.Label(top, text="Tokenizer").pack(side=tk.LEFT)
-        ttk.Radiobutton(
-            top,
-            text="fugashi",
-            value="fugashi",
-            variable=self.tokenizer_engine_var,
-            command=self.set_tokenizer_from_ui,
-        ).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Label(top, text="(fugashi/IPADIC)").pack(side=tk.LEFT, padx=(6, 12))
-        ttk.Radiobutton(
-            top,
-            text="Stanford POS",
-            value="stanford",
-            variable=self.tokenizer_engine_var,
-            command=self.set_tokenizer_from_ui,
-        ).pack(side=tk.LEFT, padx=(0, 0))
-        ttk.Label(top, text="language").pack(side=tk.LEFT, padx=(8, 0))
-        language_selector = ttk.Combobox(
-            top,
-            textvariable=self.tokenizer_language_var,
-            values=[language for _label, language, _model in STANFORD_LANGUAGE_OPTIONS],
-            state="readonly",
-            width=9,
-        )
-        language_selector.pack(side=tk.LEFT, padx=(6, 12))
-        language_selector.bind("<<ComboboxSelected>>", lambda _event: self.set_tokenizer_from_ui())
-
-        prep_actions = ttk.Frame(prep_tab, padding=(10, 0, 10, 8))
-        prep_actions.pack(fill=tk.X)
-        ttk.Button(prep_actions, text="Load BibTeX", command=self.load_bibtex).pack(side=tk.LEFT)
-        ttk.Button(prep_actions, text="Metadata", command=self.open_metadata_manager).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(prep_actions, text="Crossref", command=self.show_crossref).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(prep_actions, text="Load Join Words", command=self.load_join_words).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(prep_actions, text="Run Pre-Processing", command=self.run_preprocessing).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(prep_actions, text="Find Compounds", command=self.show_compound_candidates).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(prep_actions, text="Load Exclude Words", command=self.load_exclude_words).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(prep_actions, text="Load Variants", command=self.load_variants).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(prep_actions, text="Search Words", command=self.show_vocabulary_search).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(prep_actions, text="Stanford POS Models", command=self.open_stanford_model_manager).pack(side=tk.LEFT, padx=(6, 0))
+        Every page is built by its own _build_<page>_page method. Controls that need indexed
+        sources, a codebook or results are registered with _gate() and kept up to date by
+        refresh_action_states().
+        """
+        self.status_var = tk.StringVar(value="Add sources, then index them.")
+        self.project_name_var = tk.StringVar(value="Untitled project")
+        self.project_name_var.trace_add("write", lambda *_: self.title(f"{self.project_name_var.get()} \u2014 QWIK"))
+        self.join_status_var = tk.StringVar(value="None loaded")
+        self.exclude_status_var = tk.StringVar(value="None loaded")
+        self.variant_status_var = tk.StringVar(value="None loaded")
         self.bib_status_var = tk.StringVar(value="No BibTeX loaded.")
-        ttk.Label(prep_actions, textvariable=self.bib_status_var).pack(side=tk.LEFT, padx=(10, 0))
-
-        source_frame = ttk.Frame(prep_tab, padding=(10, 0, 10, 10))
-        source_frame.pack(fill=tk.BOTH, expand=True)
-        ttk.Label(source_frame, text="Sources").grid(row=0, column=0, sticky=tk.W)
-        source_columns = ("filename", "date", "title", "author", "type", "units", "body", "path")
-        self.source_tree = ttk.Treeview(source_frame, columns=source_columns, show="headings", height=12)
-        self.source_tree.heading("filename", text="Filename")
-        self.source_tree.heading("date", text="Date")
-        self.source_tree.heading("title", text="Title")
-        self.source_tree.heading("author", text="Author")
-        self.source_tree.heading("type", text="Type")
-        self.source_tree.heading("units", text="Units")
-        self.source_tree.heading("body", text="Body")
-        self.source_tree.heading("path", text="Path")
-        self.source_tree.column("filename", width=180, anchor=tk.W)
-        self.source_tree.column("date", width=90, anchor=tk.W)
-        self.source_tree.column("title", width=380, anchor=tk.W)
-        self.source_tree.column("author", width=170, anchor=tk.W)
-        self.source_tree.column("type", width=70, anchor=tk.CENTER)
-        self.source_tree.column("units", width=70, anchor=tk.E)
-        self.source_tree.column("body", width=420, anchor=tk.W)
-        self.source_tree.column("path", width=520, anchor=tk.W)
-        source_y = ttk.Scrollbar(source_frame, orient=tk.VERTICAL, command=self.source_tree.yview)
-        source_x = ttk.Scrollbar(source_frame, orient=tk.HORIZONTAL, command=self.source_tree.xview)
-        self.source_tree.configure(yscrollcommand=source_y.set, xscrollcommand=source_x.set)
-        self.source_tree.grid(row=1, column=0, sticky="nsew")
-        source_y.grid(row=1, column=1, sticky="ns")
-        source_x.grid(row=2, column=0, sticky="ew")
-        source_frame.rowconfigure(1, weight=1)
-        source_frame.columnconfigure(0, weight=1)
+        self.code_status_var = tk.StringVar(value="No codebook loaded.")
+        self.results_page_var = tk.StringVar(value="No KWIC results.")
+        self.term_var = tk.StringVar()
+        self.context_var = tk.IntVar(value=60)
+        self.exclude_references_var = tk.BooleanVar(value=False)
+        self.code_var = tk.StringVar()
         self.source_item_paths = {}
         self.source_item_documents = {}
+        self._action_states = {}
+        self._gated_menu_items = []
+        self._nav_buttons = {}
+        self._pages = {}
+        self.current_page = None
+        self.context_cell_value = ""
+        self._create_analysis_vars()
 
-        search_bar = ttk.Frame(analysis_tab, padding=10)
-        search_bar.pack(fill=tk.X)
+        self._build_menus()
+        self._build_status_bar()
+        shell = ttk.Frame(self)
+        shell.pack(fill=tk.BOTH, expand=True)
+        shell.rowconfigure(0, weight=1)
+        shell.columnconfigure(1, weight=1)
+        self._build_sidebar(shell)
 
-        ttk.Label(search_bar, text="Search").pack(side=tk.LEFT)
-        self.term_var = tk.StringVar()
-        term_entry = ttk.Entry(search_bar, textvariable=self.term_var, width=28)
-        term_entry.pack(side=tk.LEFT, padx=(6, 6))
-        term_entry.bind("<Return>", lambda _event: self.run_search())
+        host = ttk.Frame(shell, padding=(qtheme.SP_LG, qtheme.SP_LG, qtheme.SP_LG, qtheme.SP_SM))
+        host.grid(row=0, column=1, sticky="nsew")
+        host.rowconfigure(0, weight=1)
+        host.columnconfigure(0, weight=1)
+        builders = {
+            "sources": self._build_sources_page,
+            "words": self._build_words_page,
+            "concordance": self._build_concordance_page,
+            "codes": self._build_codes_page,
+            "analysis": self._build_analysis_page,
+        }
+        for key, _label in MAIN_PAGES:
+            page = builders[key](host)
+            page.grid(row=0, column=0, sticky="nsew")
+            self._pages[key] = page
 
-        ttk.Label(search_bar, text="Context").pack(side=tk.LEFT)
-        self.context_var = tk.IntVar(value=60)
-        ttk.Spinbox(search_bar, from_=20, to=300, increment=10, textvariable=self.context_var, width=5).pack(
-            side=tk.LEFT, padx=(6, 6)
-        )
+        self._build_shortcuts()
+        qtheme.fit_window(self, *qtheme.MAIN_WINDOW, *qtheme.MIN_WINDOW)
+        self.show_page("sources")
+        self._saved_fingerprint = self._state_fingerprint()
+        self.refresh_action_states()
 
-        ttk.Button(search_bar, text="KWIC", command=self.run_search).pack(side=tk.LEFT)
-        ttk.Button(search_bar, text="KWIC Settings", command=self.show_kwic_settings).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(search_bar, text="Export CSV", command=self.export_csv).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Label(search_bar, text="Mode").pack(side=tk.LEFT, padx=(10, 0))
-        ttk.Combobox(
-            search_bar,
-            textvariable=self.kwic_mode_var,
-            values=["Literal", "Regex", "Normalized", "Lemma"],
-            state="readonly",
-            width=10,
-        ).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Label(search_bar, text="Context").pack(side=tk.LEFT, padx=(10, 0))
-        ttk.Combobox(
-            search_bar,
-            textvariable=self.context_mode_var,
-            values=["Characters", "Tokens", "Sentence"],
-            state="readonly",
-            width=10,
-        ).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Label(search_bar, text="Unit").pack(side=tk.LEFT, padx=(10, 0))
-        ttk.Combobox(
-            search_bar,
-            textvariable=self.analysis_unit_var,
-            values=ANALYSIS_UNIT_TYPES,
-            state="readonly",
-            width=10,
-        ).pack(side=tk.LEFT, padx=(6, 0))
-        self.exclude_references_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(search_bar, text="Exclude references", variable=self.exclude_references_var).pack(
-            side=tk.LEFT, padx=(10, 0)
-        )
-
-        coding = ttk.Frame(analysis_tab, padding=(10, 0, 10, 8))
-        coding.pack(fill=tk.X)
-
-        ttk.Button(coding, text="Load Codes", command=self.load_codes).pack(side=tk.LEFT)
-        ttk.Label(coding, text="Code").pack(side=tk.LEFT, padx=(10, 0))
-        self.code_var = tk.StringVar()
-        self.code_combo = ttk.Combobox(coding, textvariable=self.code_var, values=[], state="readonly", width=28)
-        self.code_combo.pack(side=tk.LEFT, padx=(6, 6))
-        ttk.Button(coding, text="Code KWIC", command=self.run_code_search).pack(side=tk.LEFT)
-        ttk.Button(coding, text="Code Frequency", command=self.show_code_frequency).pack(side=tk.LEFT, padx=(6, 0))
-        self.code_status_var = tk.StringVar(value="No codebook loaded.")
-        ttk.Label(coding, textvariable=self.code_status_var).pack(side=tk.LEFT, padx=(10, 0))
-
-        explore = ttk.Frame(analysis_tab, padding=(10, 0, 10, 8))
-        explore.pack(fill=tk.X)
-
-        ttk.Label(explore, text="Analyze").pack(side=tk.LEFT)
+    def _create_analysis_vars(self):
         self.analysis_level_var = tk.StringVar(value="Corpus")
-        ttk.Combobox(
-            explore,
-            textvariable=self.analysis_level_var,
-            values=["Corpus", "Selected document"],
-            state="readonly",
-            width=18,
-        ).pack(side=tk.LEFT, padx=(6, 10))
-
-        ttk.Label(explore, text="Top terms").pack(side=tk.LEFT)
         self.top_terms_var = tk.IntVar(value=50)
-        ttk.Spinbox(explore, from_=10, to=300, increment=10, textvariable=self.top_terms_var, width=5).pack(
-            side=tk.LEFT, padx=(6, 10)
-        )
-
         self.min_jaccard_var = tk.DoubleVar(value=0.05)
         self.cooc_metric_var = tk.StringVar(value="Jaccard")
         self.cooc_unit_var = tk.StringVar(value=DEFAULT_COOCCURRENCE_UNIT)
@@ -4093,57 +3993,400 @@ class KWICApp(tk.Tk):
         self.termfreq_pos_filter = list(DEFAULT_TERM_FREQUENCY_POS)
         self.frequency_mode_var = tk.StringVar(value="Term frequency")
 
-        ttk.Button(explore, text="Term Frequency", command=self.show_term_frequency).pack(side=tk.LEFT)
-        ttk.Button(explore, text="Analysis Dashboard", command=self.show_analysis_dashboard).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(explore, text="Collocates", command=self.show_collocates).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(explore, text="Subcorpus Keywords", command=self.show_subcorpus_keywords).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(explore, text="Co-occurrence Network", command=self.show_cooccurrence_network).pack(
-            side=tk.LEFT, padx=(6, 0)
+    # ------------------------------------------------------------ shell
+
+    def _build_sidebar(self, parent):
+        side = ttk.Frame(parent, style="Sidebar.TFrame", padding=(qtheme.SP_LG, qtheme.SP_LG, qtheme.SP_LG, qtheme.SP_MD), width=200)
+        side.grid(row=0, column=0, sticky="ns")
+        side.grid_propagate(False)
+        ttk.Label(side, text="Project", style="Sidebar.TLabel").pack(anchor="w")
+        ttk.Label(side, textvariable=self.project_name_var, style="Sidebar.TLabel", wraplength=168).pack(
+            anchor="w", pady=(qtheme.SP_XS, 0)
+        )
+        ttk.Separator(side).pack(fill=tk.X, pady=qtheme.SP_MD)
+        for index, (key, label) in enumerate(MAIN_PAGES, start=1):
+            button = ttk.Button(
+                side,
+                text=f"{index}  {label}",
+                style="Nav.TButton",
+                command=lambda page_key=key: self.show_page(page_key),
+            )
+            button.pack(fill=tk.X, pady=2)
+            self._nav_buttons[key] = button
+
+    def _build_status_bar(self):
+        bar = ttk.Frame(self, style="StatusBar.TFrame", padding=(qtheme.SP_MD, qtheme.SP_XS))
+        bar.pack(side=tk.BOTTOM, fill=tk.X)
+        ttk.Label(bar, textvariable=self.status_var, style="Status.TLabel").pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.busy = ttk.Progressbar(bar, mode="indeterminate", length=160)
+        self.status_bar = bar
+
+    def show_page(self, key):
+        """Raise one page and mark its sidebar entry. Ignored before the pages exist."""
+        pages = self.__dict__.get("_pages")
+        if not pages or key not in pages:
+            return
+        pages[key].tkraise()
+        for name, button in self._nav_buttons.items():
+            button.state(["selected"] if name == key else ["!selected"])
+        self.current_page = key
+
+    def _page_header(self, page, title, hint):
+        ttk.Label(page, text=title, style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(page, text=hint, style="Muted.TLabel", wraplength=720, justify="left").pack(
+            anchor="w", pady=(qtheme.SP_XS, qtheme.SP_MD)
         )
 
-        results_nav = ttk.Frame(analysis_tab, padding=(10, 0, 10, 6))
-        results_nav.pack(fill=tk.X)
-        ttk.Button(results_nav, text="Previous 100", command=self.previous_results_page).pack(side=tk.LEFT)
-        ttk.Button(results_nav, text="Next 100", command=self.next_results_page).pack(side=tk.LEFT, padx=(6, 0))
-        self.results_page_var = tk.StringVar(value="No KWIC results.")
-        ttk.Label(results_nav, textvariable=self.results_page_var).pack(side=tk.LEFT, padx=(10, 0))
-        self.busy = ttk.Progressbar(results_nav, mode="indeterminate", length=160)
-        self.busy.pack(side=tk.RIGHT)
+    def _note_row(self, parent, card=False):
+        """A line under a row of controls that holds the reasons for disabled controls."""
+        row = ttk.Frame(parent, style="Card.TFrame" if card else "TFrame")
+        row.pack(fill=tk.X, pady=(qtheme.SP_XS, 0))
+        row.note_style = "CardHint.TLabel" if card else "Hint.TLabel"
+        return row
 
-        self.status_var = tk.StringVar(value="Add PDFs, TXT corpus files, or a folder, then index.")
-        ttk.Label(analysis_tab, textvariable=self.status_var, padding=(10, 0)).pack(fill=tk.X)
+    def _gate(self, key, widget, need, desc, reason, note_parent=None):
+        """Register a control whose enabled state follows refresh_action_states().
 
-        main = ttk.PanedWindow(analysis_tab, orient=tk.HORIZONTAL)
-        main.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        need: a key of _need_flags(); desc: tooltip when enabled; reason: shown on the note line
+        (a _note_row) and as tooltip when disabled. Pack the widget before calling this."""
+        note = None
+        if note_parent is not None:
+            note = ttk.Label(note_parent, style=getattr(note_parent, "note_style", "Hint.TLabel"))
+            note.pack(side=tk.LEFT, padx=(0, qtheme.SP_MD))
+        tip = qtheme.tooltip(widget, desc)
+        self._action_states[key] = {
+            "widget": widget,
+            "need": need,
+            "desc": desc,
+            "reason": reason,
+            "note": note,
+            "tip": tip,
+        }
+        return widget
 
-        right_frame = ttk.Frame(main)
-        main.add(right_frame, weight=1)
+    def _add_menu_button(self, parent, text, commands):
+        """A menu button whose menu holds (label, command) pairs."""
+        button = ttk.Menubutton(parent, text=text)
+        menu = tk.Menu(button, tearoff=False)
+        for label, command in commands:
+            menu.add_command(label=label, command=command)
+        button["menu"] = menu
+        return button
+
+    def _build_menus(self):
+        mod = "Command" if sys.platform == "darwin" else "Control"
+        mod_label = "Cmd" if sys.platform == "darwin" else "Ctrl"
+        menubar = tk.Menu(self, tearoff=False)
+        self.config(menu=menubar)
+        self._menu_bar = menubar
+
+        def add_menu(label):
+            menu = tk.Menu(menubar, tearoff=False)
+            menubar.add_cascade(label=label, menu=menu)
+            return menu
+
+        def gated(menu, label, command, need, accelerator=None):
+            menu.add_command(label=label, command=command, accelerator=accelerator or "")
+            self._gated_menu_items.append((menu, label, need))
+
+        file_menu = add_menu("File")
+        file_menu.add_command(label="New project", command=self.request_new_project, accelerator=f"{mod_label}+N")
+        file_menu.add_command(label="Open project…", command=self.request_open_project, accelerator=f"{mod_label}+O")
+        file_menu.add_command(label="Save project", command=self.save_project, accelerator=f"{mod_label}+S")
+        file_menu.add_separator()
+        if sys.platform == "darwin":
+            self.createcommand("tk::mac::Quit", self.request_quit)
+        else:
+            file_menu.add_command(label="Quit", command=self.request_quit, accelerator=f"{mod_label}+Q")
+
+        corpus_menu = add_menu("Corpus")
+        corpus_menu.add_command(label="Add PDFs…", command=self.add_pdfs)
+        corpus_menu.add_command(label="Add text corpus…", command=self.add_txt_corpus)
+        corpus_menu.add_command(label="Add folder…", command=self.add_folder)
+        corpus_menu.add_separator()
+        gated(corpus_menu, "Index sources", self.index_pdfs, "sources")
+        gated(corpus_menu, "Remove all sources", self.request_remove_all, "sources")
+        corpus_menu.add_separator()
+        gated(corpus_menu, "Load codebook…", self.load_codes, "always")
+        corpus_menu.add_command(label="Load BibTeX…", command=self.load_bibtex)
+        gated(corpus_menu, "Metadata…", self.open_metadata_manager, "pages")
+        gated(corpus_menu, "Crossref…", self.show_crossref, "pages")
+
+        words_menu = add_menu("Words")
+        words_menu.add_command(label="Load join words…", command=self.load_join_words)
+        words_menu.add_command(label="Load exclude words…", command=self.load_exclude_words)
+        words_menu.add_command(label="Load variants…", command=self.load_variants)
+        words_menu.add_separator()
+        gated(words_menu, "Run pre-processing", self.run_preprocessing, "pages")
+        gated(words_menu, "Find compounds…", self.show_compound_candidates, "pages")
+        gated(words_menu, "Search words…", self.show_vocabulary_search, "pages")
+        words_menu.add_separator()
+        words_menu.add_command(label="Stanford POS models…", command=self.open_stanford_model_manager)
+
+        analysis_menu = add_menu("Analysis")
+        gated(analysis_menu, "Term frequency…", self.show_term_frequency, "pages")
+        gated(analysis_menu, "Co-occurrence network (QWIK)…", self.show_qwik_cooccurrence, "pages")
+        analysis_menu.add_command(
+            label="Co-occurrence network (KH Coder compatible)…", command=self.show_cooccurrence_network
+        )
+        gated(analysis_menu, "Collocates…", self.show_collocates, "pages_term")
+        gated(analysis_menu, "Subcorpus keywords…", self.show_subcorpus_keywords, "pages")
+        gated(analysis_menu, "Analysis dashboard…", self.show_analysis_dashboard, "pages")
+        analysis_menu.add_separator()
+        gated(analysis_menu, "Code frequency…", self.show_code_frequency, "codes")
+
+        view_menu = add_menu("View")
+        for index, (key, label) in enumerate(MAIN_PAGES, start=1):
+            view_menu.add_command(
+                label=f"{label}",
+                command=lambda page_key=key: self.show_page(page_key),
+                accelerator=f"{mod_label}+{index}",
+            )
+        view_menu.add_separator()
+        view_menu.add_command(label="Go to search", command=self.go_to_search, accelerator=f"{mod_label}+F")
+
+        help_menu = add_menu("Help")
+        help_menu.add_command(label="About QWIK", command=self.show_about)
+        if sys.platform == "darwin":
+            self.createcommand("tk::mac::ShowAboutDialog", self.show_about)
+
+    def _build_shortcuts(self):
+        """Shortcuts are bound once, on the main window. Digits and F use Cmd/Ctrl so typing is never taken."""
+        mod = "Command" if sys.platform == "darwin" else "Control"
+        self.bind(f"<{mod}-n>", lambda _e: self.request_new_project())
+        self.bind(f"<{mod}-o>", lambda _e: self.request_open_project())
+        self.bind(f"<{mod}-s>", lambda _e: self.save_project())
+        self.bind(f"<{mod}-f>", lambda _e: self.go_to_search())
+        for index, (key, _label) in enumerate(MAIN_PAGES, start=1):
+            self.bind(f"<{mod}-Key-{index}>", lambda _e, page_key=key: self.show_page(page_key))
+        if sys.platform != "darwin":
+            self.bind(f"<{mod}-q>", lambda _e: self.request_quit())
+        self.protocol("WM_DELETE_WINDOW", self.request_quit)
+
+    def go_to_search(self):
+        self.show_page("concordance")
+        entry = self.__dict__.get("term_entry")
+        if entry is not None:
+            entry.focus_set()
+            entry.selection_range(0, tk.END)
+
+    def show_about(self):
+        messagebox.showinfo(
+            "About QWIK",
+            f"QWIK {APP_VERSION}\nCorpus analysis for Japanese texts.\n\nLicense: GPL-3.0-or-later",
+            parent=self,
+        )
+
+    # ------------------------------------------------------------ pages
+
+    def _build_sources_page(self, host):
+        page = ttk.Frame(host)
+        self._page_header(
+            page,
+            "Sources",
+            "Add PDFs, a text corpus or a folder, then index them. Search, words and analyses use the indexed text.",
+        )
+        actions = ttk.Frame(page)
+        actions.pack(fill=tk.X, pady=(0, qtheme.SP_SM))
+        self.index_button = ttk.Button(actions, text="Index sources", command=self.index_pdfs)
+        self.index_button.pack(side=tk.LEFT)
+        notes = self._note_row(page)
+        notes.pack_configure(pady=(0, qtheme.SP_SM))
+        self._gate(
+            "index", self.index_button, "sources",
+            "Read the sources and build the index.", "Index: add sources first.", note_parent=notes,
+        )
+        add_button = self._add_menu_button(
+            actions, "Add…", [("PDFs…", self.add_pdfs), ("Text corpus…", self.add_txt_corpus), ("Folder…", self.add_folder)]
+        )
+        add_button.pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
+        remove_button = ttk.Button(actions, text="Remove all", command=self.request_remove_all)
+        remove_button.pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
+        self._gate(
+            "remove", remove_button, "sources",
+            "Remove all sources and the index.", "Remove all: no sources to remove.", note_parent=notes,
+        )
+
+        self.source_tree = qtheme.table(
+            page,
+            ("filename", "date", "title", "author", "type", "units", "body", "path"),
+            headings={
+                "filename": "Filename", "date": "Date", "title": "Title", "author": "Author",
+                "type": "Type", "units": "Units", "body": "Body", "path": "Path",
+            },
+            widths={
+                "filename": 180, "date": 90, "title": 300, "author": 160, "type": 70,
+                "units": 70, "body": 320, "path": 420,
+            },
+            height=8,
+        )
+        self.source_tree.container.pack(fill=tk.BOTH, expand=True)
+        self.source_hint = ttk.Frame(self.source_tree.container, style="Card.TFrame", padding=qtheme.SP_LG)
+        ttk.Label(
+            self.source_hint, text="No sources yet. Add PDFs, a text corpus or a folder.", style="CardHeading.TLabel"
+        ).pack()
+        self._add_menu_button(
+            self.source_hint, "Add sources…",
+            [("PDFs…", self.add_pdfs), ("Text corpus…", self.add_txt_corpus), ("Folder…", self.add_folder)],
+        ).pack(pady=(qtheme.SP_SM, 0))
+
+        biblio = qtheme.section(page, "Bibliography", hint="Match BibTeX entries and metadata to the documents.")
+        biblio.pack(fill=tk.X, pady=(qtheme.SP_MD, 0))
+        row = ttk.Frame(biblio.body, style="Card.TFrame")
+        row.pack(fill=tk.X)
+        biblio_notes = self._note_row(biblio.body, card=True)
+        ttk.Button(row, text="Load BibTeX…", command=self.load_bibtex).pack(side=tk.LEFT)
+        metadata_button = ttk.Button(row, text="Metadata…", command=self.open_metadata_manager)
+        metadata_button.pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
+        self._gate("metadata", metadata_button, "pages", "Edit title and author per document.", "Metadata: index sources first.", note_parent=biblio_notes)
+        crossref_button = ttk.Button(row, text="Crossref…", command=self.show_crossref)
+        crossref_button.pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
+        self._gate("crossref", crossref_button, "pages", "Look up citations in Crossref.", "Crossref: index sources first.", note_parent=biblio_notes)
+        ttk.Label(row, textvariable=self.bib_status_var, style="CardStatus.TLabel").pack(side=tk.LEFT, padx=(qtheme.SP_MD, 0))
+        return page
+
+    def _build_words_page(self, host):
+        page = ttk.Frame(host)
+        self._page_header(
+            page,
+            "Words",
+            "Set how text is split into words, load word lists, then run pre-processing before analysis.",
+        )
+
+        tokenizer = qtheme.section(page, "Tokenizer", hint="How the Japanese text is split into words.")
+        tokenizer.pack(fill=tk.X)
+        row = ttk.Frame(tokenizer.body, style="Card.TFrame")
+        row.pack(fill=tk.X)
+        ttk.Radiobutton(
+            row, text="fugashi (IPADIC)", value="fugashi",
+            variable=self.tokenizer_engine_var, command=self.set_tokenizer_from_ui, style="Card.TRadiobutton",
+        ).pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            row, text="Stanford POS", value="stanford",
+            variable=self.tokenizer_engine_var, command=self.set_tokenizer_from_ui, style="Card.TRadiobutton",
+        ).pack(side=tk.LEFT, padx=(qtheme.SP_MD, 0))
+        ttk.Label(row, text="Language", style="CardMuted.TLabel").pack(side=tk.LEFT, padx=(qtheme.SP_LG, qtheme.SP_XS))
+        language_selector = ttk.Combobox(
+            row,
+            textvariable=self.tokenizer_language_var,
+            values=[language for _label, language, _model in STANFORD_LANGUAGE_OPTIONS],
+            state="readonly",
+            width=9,
+        )
+        language_selector.pack(side=tk.LEFT)
+        language_selector.bind("<<ComboboxSelected>>", lambda _event: self.set_tokenizer_from_ui())
+        ttk.Button(row, text="Stanford POS models…", command=self.open_stanford_model_manager).pack(
+            side=tk.LEFT, padx=(qtheme.SP_LG, 0)
+        )
+
+        lists = qtheme.section(page, "Word lists", hint="Each list is read from a plain text file, one entry per line.")
+        lists.pack(fill=tk.X, pady=(qtheme.SP_MD, 0))
+        grid = ttk.Frame(lists.body, style="Card.TFrame")
+        grid.pack(fill=tk.X)
+        grid.columnconfigure(1, weight=1)
+        word_lists = (
+            ("Join words", "Joins tokens that belong together.", self.join_status_var, self.load_join_words,
+             "Load join words: a UTF-8 text file, one rule per line, e.g. JoinedWord = part1, part2."),
+            ("Exclude words", "Left out of co-occurrence and term counts.", self.exclude_status_var, self.load_exclude_words,
+             "Load exclude words: a UTF-8 text file, words separated by commas or lines; /regex/ entries allowed."),
+            ("Variants", "Maps spelling variants to one form.", self.variant_status_var, self.load_variants,
+             "Load variants: a UTF-8 text file, one group per line, e.g. canonical = variant1, variant2."),
+        )
+        for row_index, (label, hint, status_var, command, tip) in enumerate(word_lists):
+            ttk.Label(grid, text=label, style="CardHeading.TLabel").grid(
+                row=row_index, column=0, sticky="w", padx=(0, qtheme.SP_MD), pady=qtheme.SP_XS
+            )
+            text_column = ttk.Frame(grid, style="Card.TFrame")
+            text_column.grid(row=row_index, column=1, sticky="w", pady=qtheme.SP_XS)
+            ttk.Label(text_column, text=hint, style="CardHint.TLabel").pack(anchor="w")
+            ttk.Label(text_column, textvariable=status_var, style="CardStatus.TLabel").pack(anchor="w")
+            load_button = ttk.Button(grid, text="Load…", command=command)
+            load_button.grid(row=row_index, column=2, sticky="e", pady=qtheme.SP_XS)
+            qtheme.tooltip(load_button, tip)
+
+        actions = qtheme.section(page, "Prepare and search", hint="These need indexed sources.")
+        actions.pack(fill=tk.X, pady=(qtheme.SP_MD, 0))
+        row = ttk.Frame(actions.body, style="Card.TFrame")
+        row.pack(fill=tk.X)
+        run_button = ttk.Button(row, text="Run pre-processing", style="Primary.TButton", command=self.run_preprocessing)
+        run_button.pack(side=tk.LEFT)
+        notes = self._note_row(actions.body, card=True)
+        self._gate("preprocess", run_button, "pages", "Split all text units with the current settings.", "Run pre-processing: index sources first.", note_parent=notes)
+        compounds_button = ttk.Button(row, text="Find compounds…", command=self.show_compound_candidates)
+        compounds_button.pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
+        self._gate("compounds", compounds_button, "pages", "Suggest compound words to join.", "Find compounds: index sources first.", note_parent=notes)
+        words_button = ttk.Button(row, text="Search words…", command=self.show_vocabulary_search)
+        words_button.pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
+        self._gate("words", words_button, "pages", "Look up words and their counts.", "Search words: index sources first.", note_parent=notes)
+        return page
+
+    def _build_concordance_page(self, host):
+        page = ttk.Frame(host)
+        self._page_header(
+            page,
+            "Concordance (KWIC)",
+            "Every hit of the search term with its left and right context. Double-click a row to open its PDF.",
+        )
+
+        search_row = ttk.Frame(page)
+        search_row.pack(fill=tk.X)
+        ttk.Label(search_row, text="Search", style="Heading.TLabel").pack(side=tk.LEFT)
+        self.term_entry = ttk.Entry(search_row, textvariable=self.term_var, width=40)
+        self.term_entry.pack(side=tk.LEFT, padx=(qtheme.SP_SM, qtheme.SP_SM), fill=tk.X, expand=True)
+        self.term_entry.bind("<Return>", lambda _event: self.run_search())
+        search_button = ttk.Button(search_row, text="Search", style="Primary.TButton", command=self.run_search)
+        search_button.pack(side=tk.LEFT)
+        notes = self._note_row(page)
+        self._gate("search", search_button, "search", "Search the indexed text.", "Search: index sources first.", note_parent=notes)
+
+        options = ttk.Frame(page)
+        options.pack(fill=tk.X, pady=(qtheme.SP_SM, 0))
+        ttk.Label(options, text="Match").pack(side=tk.LEFT)
+        ttk.Combobox(
+            options, textvariable=self.kwic_mode_var, values=["Literal", "Regex", "Normalized", "Lemma"],
+            state="readonly", width=10,
+        ).pack(side=tk.LEFT, padx=(qtheme.SP_XS, qtheme.SP_LG))
+        context_group = ttk.Frame(options)
+        context_group.pack(side=tk.LEFT, padx=(0, qtheme.SP_LG))
+        ttk.Label(context_group, text="Context").pack(side=tk.LEFT)
+        ttk.Spinbox(context_group, from_=20, to=300, increment=10, textvariable=self.context_var, width=5).pack(
+            side=tk.LEFT, padx=(qtheme.SP_XS, qtheme.SP_XS)
+        )
+        ttk.Combobox(
+            context_group, textvariable=self.context_mode_var, values=["Characters", "Tokens", "Sentence"],
+            state="readonly", width=10,
+        ).pack(side=tk.LEFT)
+        ttk.Label(options, text="Unit").pack(side=tk.LEFT)
+        ttk.Combobox(
+            options, textvariable=self.analysis_unit_var, values=ANALYSIS_UNIT_TYPES, state="readonly", width=10,
+        ).pack(side=tk.LEFT, padx=(qtheme.SP_XS, 0))
+        options_more = ttk.Frame(page)
+        options_more.pack(fill=tk.X, pady=(0, qtheme.SP_SM))
+        ttk.Checkbutton(options_more, text="Exclude references", variable=self.exclude_references_var).pack(side=tk.LEFT)
+        ttk.Button(options_more, text="More settings…", command=self.show_kwic_settings).pack(side=tk.LEFT, padx=(qtheme.SP_LG, 0))
 
         columns = ("code", "title", "author", "page", "left", "keyword", "right")
-        self.tree = ttk.Treeview(right_frame, columns=columns, show="headings")
-        self.tree.heading("code", text="Code")
-        self.tree.heading("title", text="Title")
-        self.tree.heading("author", text="Author")
-        self.tree.heading("page", text="Page")
-        self.tree.heading("left", text="Left context")
-        self.tree.heading("keyword", text="Keyword")
-        self.tree.heading("right", text="Right context")
-        self.tree.column("code", width=150, anchor=tk.W)
-        self.tree.column("title", width=260, anchor=tk.W)
-        self.tree.column("author", width=180, anchor=tk.W)
-        self.tree.column("page", width=60, anchor=tk.CENTER)
-        self.tree.column("left", width=380, anchor=tk.E)
-        self.tree.column("keyword", width=120, anchor=tk.CENTER)
-        self.tree.column("right", width=380, anchor=tk.W)
+        self.tree = qtheme.table(
+            page,
+            columns,
+            headings={
+                "code": "Code", "title": "Title", "author": "Author", "page": "Page",
+                "left": "Left context", "keyword": "Keyword", "right": "Right context",
+            },
+            widths={
+                "code": 150, "title": 240, "author": 160, "page": 60,
+                "left": 360, "keyword": 120, "right": 360,
+            },
+            height=9,
+        )
+        self.tree.container.pack(fill=tk.BOTH, expand=True)
+        self.tree.column("page", anchor=tk.CENTER)
+        self.tree.column("left", anchor=tk.E)
+        self.tree.column("keyword", anchor=tk.CENTER)
         self.configure_result_columns(show_code=False)
-
-        y_scroll = ttk.Scrollbar(right_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        x_scroll = ttk.Scrollbar(right_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
-        self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
         self.tree.bind("<Double-1>", self.open_selected_pdf)
         self.tree.bind("<Button-2>", self.show_result_context_menu)
         self.tree.bind("<Button-3>", self.show_result_context_menu)
-        self.context_cell_value = ""
         self.result_menu = tk.Menu(self, tearoff=False)
         self.result_menu.add_command(label="Copy Cell", command=self.copy_context_cell)
         self.result_menu.add_command(label="Copy Title", command=lambda: self.copy_context_field("title"))
@@ -4152,11 +4395,245 @@ class KWICApp(tk.Tk):
         self.result_menu.add_separator()
         self.result_menu.add_command(label="Open in PDF viewer", command=self.open_selected_in_system_pdf_viewer)
 
-        self.tree.grid(row=0, column=0, sticky="nsew")
-        y_scroll.grid(row=0, column=1, sticky="ns")
-        x_scroll.grid(row=1, column=0, sticky="ew")
-        right_frame.rowconfigure(0, weight=1)
-        right_frame.columnconfigure(0, weight=1)
+        pager = ttk.Frame(page)
+        pager.pack(fill=tk.X, pady=(qtheme.SP_SM, 0))
+        previous_button = ttk.Button(pager, text="Previous 100", command=self.previous_results_page)
+        previous_button.pack(side=tk.LEFT)
+        next_button = ttk.Button(pager, text="Next 100", command=self.next_results_page)
+        next_button.pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
+        ttk.Label(pager, textvariable=self.results_page_var, style="Muted.TLabel").pack(side=tk.LEFT, padx=(qtheme.SP_MD, 0))
+        export_button = ttk.Button(pager, text="Export CSV…", command=self.export_csv)
+        export_button.pack(side=tk.RIGHT)
+        notes = self._note_row(page)
+        self._gate("previous", previous_button, "prev", "Show the previous 100 hits.", "Previous: this is the first page.", note_parent=notes)
+        self._gate("next", next_button, "next", "Show the next 100 hits.", "Next: no more hits.", note_parent=notes)
+        self._gate("export", export_button, "results", "Save the hits as a CSV file.", "Export: no results to export.", note_parent=notes)
+        return page
+
+    def _build_codes_page(self, host):
+        page = ttk.Frame(host)
+        self._page_header(
+            page,
+            "Codes",
+            "Load a codebook (word lists or KH Coder rules) to search, count or show its codes in context.",
+        )
+        codebook = qtheme.section(page, "Codebook", hint="The codebook file is read as plain text.")
+        codebook.pack(fill=tk.X)
+        row = ttk.Frame(codebook.body, style="Card.TFrame")
+        row.pack(fill=tk.X)
+        ttk.Button(row, text="Load codebook…", command=self.load_codes).pack(side=tk.LEFT)
+        ttk.Label(row, textvariable=self.code_status_var, style="CardStatus.TLabel").pack(side=tk.LEFT, padx=(qtheme.SP_MD, 0))
+
+        codes = qtheme.section(page, "Code list", hint="Choose a code, then show its hits or its frequency.")
+        codes.pack(fill=tk.X, pady=(qtheme.SP_MD, 0))
+        row = ttk.Frame(codes.body, style="Card.TFrame")
+        row.pack(fill=tk.X)
+        ttk.Label(row, text="Code", style="CardMuted.TLabel").pack(side=tk.LEFT)
+        self.code_combo = ttk.Combobox(row, textvariable=self.code_var, values=[], state="readonly", width=36)
+        self.code_combo.pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0), fill=tk.X, expand=True)
+        buttons = ttk.Frame(codes.body, style="Card.TFrame")
+        buttons.pack(fill=tk.X, pady=(qtheme.SP_SM, 0))
+        kwic_button = ttk.Button(buttons, text="Show in concordance", style="Primary.TButton", command=self.run_code_search)
+        kwic_button.pack(side=tk.LEFT)
+        frequency_button = ttk.Button(buttons, text="Code frequency…", command=self.show_code_frequency)
+        frequency_button.pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
+        notes = self._note_row(codes.body, card=True)
+        self._gate("code_kwic", kwic_button, "codes", "Show the hits of this code in the concordance.",
+                   "Show in concordance: load a codebook and index sources first.", note_parent=notes)
+        self._gate("code_frequency", frequency_button, "codes", "Count the documents and hits per code.",
+                   "Code frequency: load a codebook and index sources first.", note_parent=notes)
+        return page
+
+    def _build_analysis_page(self, host):
+        page = ttk.Frame(host)
+        self._page_header(
+            page,
+            "Analysis",
+            "Choose the scope, then an analysis. Collocates and the dashboard use the Term, the same as the concordance search.",
+        )
+        scope = ttk.Frame(page)
+        scope.pack(fill=tk.X, pady=(0, qtheme.SP_MD))
+        ttk.Label(scope, text="Scope").pack(side=tk.LEFT)
+        ttk.Combobox(
+            scope, textvariable=self.analysis_level_var, values=["Corpus", "Selected document"],
+            state="readonly", width=18,
+        ).pack(side=tk.LEFT, padx=(qtheme.SP_XS, qtheme.SP_LG))
+        ttk.Label(scope, text="Top terms").pack(side=tk.LEFT)
+        ttk.Spinbox(scope, from_=10, to=300, increment=10, textvariable=self.top_terms_var, width=5).pack(
+            side=tk.LEFT, padx=(qtheme.SP_XS, qtheme.SP_LG)
+        )
+        ttk.Label(scope, text="Term").pack(side=tk.LEFT)
+        ttk.Entry(scope, textvariable=self.term_var, width=18).pack(side=tk.LEFT, padx=(qtheme.SP_XS, 0))
+
+        cards = ttk.Frame(page)
+        cards.pack(fill=tk.BOTH, expand=True)
+        cards.columnconfigure(0, weight=1, uniform="analysis")
+        cards.columnconfigure(1, weight=1, uniform="analysis")
+        entries = (
+            ("analysis_frequency", "Term frequency",
+             "Counts how often each word occurs, by word type.", "Show term frequency",
+             self.show_term_frequency, "pages"),
+            ("analysis_qwik_network", "Co-occurrence network (QWIK)",
+             "Links words that appear close together in the text.", "Open QWIK network settings",
+             self.show_qwik_cooccurrence, "pages"),
+            ("analysis_kh_network", "Co-occurrence network (KH Coder compatible)",
+             "KH Coder-style network from a KH Coder file. Works without sources.", "Open KH Coder network",
+             self.show_cooccurrence_network, "always"),
+            ("analysis_collocates", "Collocates",
+             "Words that appear near the search term.", "Show collocates",
+             self.show_collocates, "pages_term"),
+            ("analysis_keywords", "Subcorpus keywords",
+             "Words that are unusually frequent in the chosen scope compared with the rest.", "Show keywords",
+             self.show_subcorpus_keywords, "pages"),
+            ("analysis_dashboard", "Analysis dashboard",
+             "Charts for the indexed text: overview, terms, timeline and similarity.", "Open dashboard",
+             self.show_analysis_dashboard, "pages"),
+        )
+        for index, (key, title, explanation, button_text, command, need) in enumerate(entries):
+            card = qtheme.section(cards, title, hint=explanation, wraplength=380)
+            card.grid(row=index // 2, column=index % 2, sticky="nsew", padx=(0, qtheme.SP_MD) if index % 2 == 0 else 0,
+                      pady=(0, qtheme.SP_MD))
+            button = ttk.Button(card.body, text=button_text, command=command)
+            button.pack(anchor="w")
+            notes = self._note_row(card.body, card=True)
+            self._gate(key, button, need, explanation, "Index sources first." if need != "pages_term"
+                       else "Index sources and enter a search term first.", note_parent=notes)
+        return page
+
+    # ------------------------------------------------------------ state
+
+    def _need_flags(self):
+        """What each gate needs, computed from the app state. Stub-safe: missing attributes count as empty."""
+        indexing = bool(getattr(self, "indexing", False))
+        searching = bool(getattr(self, "searching", False))
+        pages = bool(self.pages)
+        term = bool(self.term_var.get().strip())
+        results_page = getattr(self, "results_page", 0)
+        return {
+            "always": True,
+            "sources": bool(self.pdf_paths) and not indexing,
+            "pages": pages,
+            "pages_term": pages and term,
+            "codes": pages and bool(self.codes),
+            "search": pages and not searching,
+            "results": bool(self.results),
+            "prev": results_page > 0,
+            "next": bool(getattr(self, "results_has_more", False)),
+        }
+
+    def refresh_action_states(self):
+        """Recompute every enabled/disabled state, reason, tooltip, menu entry and status text.
+
+        Called after indexing, Remove all, new/open project, save, codebook load, word-list load and
+        search, so no control or label can show a stale state. Safe on test stubs."""
+        needs = self._need_flags()
+        for entry in self.__dict__.get("_action_states", {}).values():
+            enabled = needs.get(entry["need"], True)
+            entry["widget"].state(["!disabled"] if enabled else ["disabled"])
+            entry["tip"].set_text(entry["desc"] if enabled else entry["reason"])
+            if entry["note"] is not None:
+                entry["note"].configure(text="" if enabled else entry["reason"])
+        for menu, label, need in self.__dict__.get("_gated_menu_items", []):
+            menu.entryconfigure(label, state="normal" if needs.get(need, True) else "disabled")
+
+        index_entry = self.__dict__.get("_action_states", {}).get("index")
+        if index_entry is not None:
+            index_entry["widget"].configure(style="Primary.TButton" if self.pdf_paths else "TButton")
+        hint = self.__dict__.get("source_hint")
+        if hint is not None:
+            if self.pdf_paths:
+                hint.place_forget()
+            else:
+                hint.place(relx=0.5, rely=0.45, anchor="center")
+
+        self.project_name_var.set(Path(self.project_path).stem if self.project_path else "Untitled project")
+        self.join_status_var.set(
+            f"{len(self.join_rules)} rules from {self.join_rules_path.name}" if self.join_rules_path else "None loaded"
+        )
+        if self.exclude_words_path:
+            words = len(wordlist_words(self.exclude_words))
+            self.exclude_status_var.set(f"{words} words from {self.exclude_words_path.name}")
+        else:
+            self.exclude_status_var.set("None loaded")
+        self.variant_status_var.set(
+            f"{len(self.variant_dictionary)} entries from {self.variant_dictionary_path.name}"
+            if self.variant_dictionary_path
+            else "None loaded"
+        )
+
+    def start_busy(self):
+        self.busy.pack(side=tk.RIGHT)
+        self.busy.start(50)
+
+    def stop_busy(self):
+        self.busy.stop()
+        self.busy.pack_forget()
+
+    def _state_fingerprint(self):
+        """Cheap fingerprint of what save_project writes: sources, codebook, word lists, metadata, search term, tokenizer."""
+        state = {
+            "sources": [str(path) for path in self.pdf_paths],
+            "codes": self.codes,
+            "codebook": str(self.codebook_path or ""),
+            "bibtex": str(self.bibtex_path or ""),
+            "metadata": self.metadata_overrides,
+            "join": str(self.join_rules_path or ""),
+            "join_rules": self.join_rules,
+            "exclude": str(self.exclude_words_path or ""),
+            "variants": str(self.variant_dictionary_path or ""),
+            "txt": self.txt_parse_settings,
+            "term": self.term_var.get(),
+            "tokenizer": [self.tokenizer_engine_var.get(), self.tokenizer_language_var.get()],
+        }
+        encoded = json_dumps(state).encode("utf-8")
+        return hashlib.sha1(encoded).hexdigest()
+
+    def _unsaved_summary(self):
+        parts = [f"{len(self.pdf_paths)} sources", f"{len(self.codes)} codes"]
+        if self.metadata_overrides:
+            parts.append("metadata edits")
+        if self.term_var.get().strip():
+            parts.append(f"search term “{self.term_var.get().strip()}”")
+        return ", ".join(parts)
+
+    def confirm_discard(self, action):
+        """Ask before work that is not saved is thrown away. True when nothing changed since the last save, open or new."""
+        if self._state_fingerprint() == self._saved_fingerprint:
+            return True
+        return messagebox.askyesno(
+            "Discard the current project?",
+            f"{action} will discard unsaved work: {self._unsaved_summary()}.\n\n"
+            "Save the project first if you want to keep it. Continue?",
+            default=messagebox.NO,
+            icon=messagebox.WARNING,
+            parent=self,
+        )
+
+    def request_new_project(self):
+        if self.confirm_discard("New project"):
+            self.new_project()
+
+    def request_open_project(self):
+        if self.confirm_discard("Opening a project"):
+            self.open_project()
+
+    def request_quit(self):
+        if self.confirm_discard("Quitting"):
+            self.destroy()
+
+    def request_remove_all(self):
+        count = len(self.pdf_paths)
+        if not count:
+            return
+        if messagebox.askyesno(
+            "Remove all sources?",
+            f"Remove the {count} sources and the index? Sources are not deleted from disk, "
+            "but they must be added again.",
+            default=messagebox.NO,
+            icon=messagebox.WARNING,
+            parent=self,
+        ):
+            self.clear_index()
 
     def new_project(self):
         self.pdf_paths = []
@@ -4227,6 +4704,9 @@ class KWICApp(tk.Tk):
         self.refresh_source_view()
         self._clear_results()
         self.status_var.set("New project.")
+        self._saved_fingerprint = self._state_fingerprint()
+        self.show_page("sources")
+        self.refresh_action_states()
 
     def open_project(self):
         project_file = filedialog.askopenfilename(
@@ -4357,6 +4837,8 @@ class KWICApp(tk.Tk):
             status += f" Missing sources: {len(missing)}"
             messagebox.showwarning("Missing sources", "\n".join(missing[:30]))
         self.status_var.set(status)
+        self._saved_fingerprint = self._state_fingerprint()
+        self.refresh_action_states()
 
     def save_project(self):
         previous_project_path = self.project_path
@@ -4434,6 +4916,8 @@ class KWICApp(tk.Tk):
             return
 
         self.status_var.set(f"Saved project: {self.project_path}")
+        self._saved_fingerprint = self._state_fingerprint()
+        self.refresh_action_states()
 
     def add_pdfs(self):
         files = filedialog.askopenfilenames(
@@ -4488,6 +4972,7 @@ class KWICApp(tk.Tk):
 
         self.refresh_source_view()
         self.status_var.set(f"Sources selected: {len(self.pdf_paths)} ({added} added)")
+        self.refresh_action_states()
 
     def refresh_source_view(self):
         if not hasattr(self, "source_tree"):
@@ -4523,12 +5008,6 @@ class KWICApp(tk.Tk):
             elif not selected_document_id and selected_path is not None and row["path"] == str(selected_path.resolve()):
                 self.source_tree.selection_set(item_id)
                 self.source_tree.focus(item_id)
-
-    def start_busy(self):
-        self.busy.start(12)
-
-    def stop_busy(self):
-        self.busy.stop()
 
     def configure_result_columns(self, show_code=False):
         display_columns = ("title", "author", "page", "left", "keyword", "right")
@@ -4606,6 +5085,7 @@ class KWICApp(tk.Tk):
         self.refresh_source_view()
         self._clear_results()
         self.status_var.set("Cleared.")
+        self.refresh_action_states()
 
     def index_pdfs(self):
         if self.indexing:
@@ -4686,6 +5166,7 @@ class KWICApp(tk.Tk):
             messagebox.showwarning("No search term", "Enter a search term.")
             return
 
+        self.show_page("concordance")
         self.results_page = 0
         self.current_search = {"mode": "kwic", "term": term}
         self.start_search_thread("kwic", term=term)
@@ -4888,6 +5369,7 @@ class KWICApp(tk.Tk):
         if encoding != "UTF-8":
             kind = f"{kind}, {encoding}"
         self.code_status_var.set(f"{len(self.codes)} codes loaded from {path.name} ({kind})")
+        self.refresh_action_states()
 
     def show_vocabulary_search(self):
         if not self.pages:
@@ -4987,6 +5469,7 @@ class KWICApp(tk.Tk):
             page.tokens = None
             page.token_pos = None
         self.status_var.set(f"Loaded {len(self.join_rules)} token join rules.")
+        self.refresh_action_states()
 
     def load_exclude_words(self):
         path = filedialog.askopenfilename(title="Load co-occurrence exclude wordlist")
@@ -5001,6 +5484,7 @@ class KWICApp(tk.Tk):
         words = len(wordlist_words(self.exclude_words))
         regexes = len(normalize_wordlist(self.exclude_words)["regexes"])
         self.status_var.set(f"Loaded {words} excluded words and {regexes} excluded regexes.")
+        self.refresh_action_states()
 
     def load_variants(self):
         path = filedialog.askopenfilename(title="Load variant dictionary")
@@ -5013,6 +5497,7 @@ class KWICApp(tk.Tk):
             return
         self.variant_dictionary_path = Path(path)
         self.status_var.set(f"Loaded {len(self.variant_dictionary)} variant lookup entries.")
+        self.refresh_action_states()
 
     def show_compound_candidates(self):
         if not self.pages:
@@ -5176,6 +5661,7 @@ class KWICApp(tk.Tk):
         if not self.codes:
             messagebox.showwarning("No codes", "Load a codebook first.")
             return
+        self.show_page("concordance")
 
         code_name = self.code_var.get()
         if code_name not in self.codes:
@@ -5715,6 +6201,20 @@ class KWICApp(tk.Tk):
             LOGGER.exception("KH network failed after %.3fs", time.perf_counter() - started)
             self.events.put(("kh_network_done", title, None, None, settings, str(exc) or repr(exc)))
 
+    def show_qwik_cooccurrence(self):
+        """Direct entry to the QWIK co-occurrence settings (the KH Coder-compatible network has its own entry)."""
+        if self.analysis_running:
+            messagebox.showinfo("Analysis", "An analysis is already running.")
+            return
+        if not self.pages:
+            messagebox.showwarning("Not indexed", "Index sources before analyzing.")
+            return
+        try:
+            require_tokenizer(self)
+        except RuntimeError:
+            return
+        CooccurrenceSettingsWindow(self)
+
     def show_cooccurrence_network(self):
         if self.analysis_running:
             messagebox.showinfo("Analysis", "An analysis is already running.")
@@ -5914,6 +6414,7 @@ class KWICApp(tk.Tk):
                         status += f" Errors: {len(errors)}"
                         messagebox.showwarning("Indexing errors", "\n".join(errors[:20]))
                     self.status_var.set(status)
+                    self.refresh_action_states()
                 elif event[0] == "search_done":
                     rows = event[1]
                     label = event[2]
@@ -5931,6 +6432,7 @@ class KWICApp(tk.Tk):
                     self.results = rows
                     self.results_has_more = has_more
                     self._render_results()
+                    self.refresh_action_states()
                     end = offset + len(rows)
                     if rows:
                         more = " More available." if has_more else ""
@@ -6057,9 +6559,8 @@ class StanfordModelManagerWindow(tk.Toplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.parent_app = parent
-        self.title("Stanford POS Models")
-        self.geometry("680x590")
-        self.minsize(600, 480)
+        self.title("Stanford POS models")
+        qtheme.dialog_size(self, 680, 510, 600, 420)
         self.transient(parent)
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         self.events = queue.Queue()
@@ -6072,9 +6573,17 @@ class StanfordModelManagerWindow(tk.Toplevel):
         self._build_ui()
         self.refresh_status()
         self.after(100, self._process_events)
+        qtheme.bind_keys(self, self.destroy)
 
     def _build_ui(self):
-        outer = ttk.Frame(self, padding=12)
+        footer = qtheme.button_bar(self)
+        self.download_button = ttk.Button(footer, text="Download selected", command=self.download_selected, style="Primary.TButton")
+        self.download_button.pack(side=tk.RIGHT)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT, padx=(0, qtheme.SP_SM))
+
+        scroll = qtheme.ScrollableFrame(self)
+        scroll.pack(fill=tk.BOTH, expand=True)
+        outer = ttk.Frame(scroll.inner, padding=qtheme.SP_MD)
         outer.pack(fill=tk.BOTH, expand=True)
 
         ttk.Label(
@@ -6083,38 +6592,37 @@ class StanfordModelManagerWindow(tk.Toplevel):
                 "Download the Stanford POS Tagger 4.2.0 bundle. QWIK keeps one Java "
                 "tagger server alive and reuses it across the corpus. Java 8+ is required."
             ),
-            wraplength=630,
+            wraplength=600,
         ).pack(anchor=tk.W)
-        ttk.Label(outer, textvariable=self.model_dir_var, foreground="#555555", wraplength=570).pack(
-            anchor=tk.W, pady=(5, 12)
+        ttk.Label(outer, textvariable=self.model_dir_var, style="Muted.TLabel", wraplength=600).pack(
+            anchor=tk.W, pady=(qtheme.SP_XS, qtheme.SP_MD)
         )
 
-        language_frame = ttk.LabelFrame(outer, text="Language models", padding=8)
-        language_frame.pack(fill=tk.BOTH, expand=True)
+        language_card = qtheme.section(outer, "Language models", wraplength=600)
+        language_card.pack(fill=tk.BOTH, expand=True)
+        language_frame = language_card.body
         language_frame.columnconfigure(1, weight=1)
-        ttk.Label(language_frame, text="Download").grid(row=0, column=0, sticky=tk.W, padx=(0, 20))
-        ttk.Label(language_frame, text="Language").grid(row=0, column=1, sticky=tk.W)
-        ttk.Label(language_frame, text="Status").grid(row=0, column=2, sticky=tk.W, padx=(20, 0))
+        ttk.Label(language_frame, text="Download", style="CardHeading.TLabel").grid(row=0, column=0, sticky=tk.W, padx=(0, qtheme.SP_LG))
+        ttk.Label(language_frame, text="Language", style="CardHeading.TLabel").grid(row=0, column=1, sticky=tk.W)
+        ttk.Label(language_frame, text="Status", style="CardHeading.TLabel").grid(row=0, column=2, sticky=tk.W, padx=(qtheme.SP_LG, 0))
 
         for row, (label, language, _model) in enumerate(STANFORD_LANGUAGE_OPTIONS, start=1):
             selected = tk.BooleanVar(value=language in {"en", "zh", "de"})
             status = tk.StringVar(value="Checking...")
             self.language_vars[language] = selected
             self.status_vars[language] = status
-            ttk.Checkbutton(language_frame, variable=selected).grid(row=row, column=0, sticky=tk.W)
-            ttk.Label(language_frame, text=f"{label} ({language})").grid(row=row, column=1, sticky=tk.W, pady=2)
-            ttk.Label(language_frame, textvariable=status).grid(row=row, column=2, sticky=tk.W, padx=(20, 0))
+            ttk.Checkbutton(language_frame, variable=selected, style="Card.TCheckbutton").grid(row=row, column=0, sticky=tk.W)
+            ttk.Label(language_frame, text=f"{label} ({language})", style="Card.TLabel").grid(row=row, column=1, sticky=tk.W, pady=2)
+            ttk.Label(language_frame, textvariable=status, style="CardMuted.TLabel").grid(row=row, column=2, sticky=tk.W, padx=(qtheme.SP_LG, 0))
 
         actions = ttk.Frame(outer)
-        actions.pack(fill=tk.X, pady=(12, 8))
+        actions.pack(fill=tk.X, pady=(qtheme.SP_MD, qtheme.SP_SM))
         ttk.Button(actions, text="Select common", command=self.select_common).pack(side=tk.LEFT)
-        ttk.Button(actions, text="Refresh", command=self.refresh_status).pack(side=tk.LEFT, padx=(6, 0))
-        self.download_button = ttk.Button(actions, text="Download selected", command=self.download_selected)
-        self.download_button.pack(side=tk.RIGHT)
+        ttk.Button(actions, text="Refresh", command=self.refresh_status).pack(side=tk.LEFT, padx=(qtheme.SP_XS, 0))
 
-        status_frame = ttk.LabelFrame(outer, text="Activity", padding=8)
-        status_frame.pack(fill=tk.X)
-        ttk.Label(status_frame, textvariable=self.status_var, wraplength=570).pack(anchor=tk.W)
+        status_card = qtheme.section(outer, "Activity", wraplength=600)
+        status_card.pack(fill=tk.X)
+        ttk.Label(status_card.body, textvariable=self.status_var, style="Card.TLabel", wraplength=600).pack(anchor=tk.W)
 
     def select_common(self):
         for language, variable in self.language_vars.items():
@@ -6208,25 +6716,28 @@ class StanfordModelManagerWindow(tk.Toplevel):
 
 
 class AnalysisDashboardWindow(tk.Toplevel):
-    PALETTE = ["#4e79a7", "#f28e2b", "#59a14f", "#e15759", "#76b7b2", "#edc949", "#b07aa1", "#9c755f"]
+    PALETTE = list(qtheme.CATEGORICAL)
 
     def __init__(self, parent, pages, term, join_rules, excluded_words, pos_filter):
         super().__init__(parent)
-        self.title("Analysis Dashboard")
-        self.geometry("1300x850")
+        self.title("Analysis dashboard")
+        qtheme.dialog_size(self, 1240, 840, 700, 420)
         self.pages = pages
         self.term = term
         self.join_rules = join_rules
         self.excluded_words = excluded_words
         self.pos_filter = pos_filter
         self._build_ui()
+        qtheme.bind_keys(self, self.destroy)
 
     def set_canvas_scrollregion(self, canvas, width, height):
         canvas.configure(scrollregion=(0, 0, max(width, canvas.winfo_width()), max(height, canvas.winfo_height())))
 
     def _build_ui(self):
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
         notebook = ttk.Notebook(self)
-        notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=qtheme.SP_SM, pady=qtheme.SP_SM)
         self.add_overview_tab(notebook)
         self.add_term_frequency_tab(notebook)
         self.add_kwic_heatmap_tab(notebook)
@@ -6241,7 +6752,7 @@ class AnalysisDashboardWindow(tk.Toplevel):
     def canvas_tab(self, notebook, title):
         frame = ttk.Frame(notebook)
         notebook.add(frame, text=title)
-        canvas = tk.Canvas(frame, background="white")
+        canvas = tk.Canvas(frame, background=qtheme.SURFACE)
         y_scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=canvas.yview)
         x_scroll = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=canvas.xview)
         canvas.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set, scrollregion=(0, 0, 1200, 800))
@@ -6257,7 +6768,7 @@ class AnalysisDashboardWindow(tk.Toplevel):
     def add_overview_tab(self, notebook):
         outer = ttk.Frame(notebook)
         notebook.add(outer, text="Overview")
-        canvas = tk.Canvas(outer, background="white")
+        canvas = tk.Canvas(outer, background=qtheme.SURFACE)
         y_scroll = ttk.Scrollbar(outer, orient=tk.VERTICAL, command=canvas.yview)
         x_scroll = ttk.Scrollbar(outer, orient=tk.HORIZONTAL, command=canvas.xview)
         frame = ttk.Frame(canvas, padding=12)
@@ -6284,7 +6795,7 @@ class AnalysisDashboardWindow(tk.Toplevel):
             ("Tokenizer POS filter", ", ".join(self.pos_filter or [])),
         ]
         for index, (label, value) in enumerate(rows):
-            ttk.Label(frame, text=label, font=("TkDefaultFont", 12, "bold")).grid(row=index, column=0, sticky=tk.W, pady=6)
+            ttk.Label(frame, text=label, font=qtheme.font("bold")).grid(row=index, column=0, sticky=tk.W, pady=6)
             ttk.Label(frame, text=str(value), wraplength=900).grid(row=index, column=1, sticky=tk.W, pady=6, padx=(12, 0))
 
     def add_term_frequency_tab(self, notebook):
@@ -6470,14 +6981,19 @@ class VocabularySearchWindow(tk.Toplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.parent = parent
-        self.title("Search Words")
-        self.geometry("1050x720")
+        self.title("Search words")
+        qtheme.dialog_size(self, 1050, 760, 880, 420)
         self.rows = []
         self.pos_vars = {}
         self._build_ui()
         self.refresh()
+        qtheme.bind_keys(self, self.destroy)
 
     def _build_ui(self):
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(footer, text="Export CSV…", command=self.export_csv).pack(side=tk.RIGHT, padx=(0, qtheme.SP_SM))
+        ttk.Button(footer, text="Stats…", command=self.show_stats).pack(side=tk.RIGHT, padx=(0, qtheme.SP_SM))
         toolbar = ttk.Frame(self, padding=8)
         toolbar.pack(fill=tk.X)
         ttk.Label(toolbar, text="Search").pack(side=tk.LEFT)
@@ -6502,9 +7018,7 @@ class VocabularySearchWindow(tk.Toplevel):
             state="readonly",
             width=18,
         ).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(toolbar, text="Search", command=self.refresh).pack(side=tk.LEFT)
-        ttk.Button(toolbar, text="Stats", command=self.show_stats).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(toolbar, text="Export CSV", command=self.export_csv).pack(side=tk.RIGHT)
+        ttk.Button(toolbar, text="Search", command=self.refresh, style="Primary.TButton").pack(side=tk.LEFT)
 
         pos_frame = ttk.LabelFrame(self, text="POS filter", padding=6)
         pos_frame.pack(fill=tk.X, padx=8, pady=(0, 8))
@@ -6658,12 +7172,15 @@ class VocabularySearchWindow(tk.Toplevel):
 class VocabularyStatsWindow(tk.Toplevel):
     def __init__(self, parent, stats):
         super().__init__(parent)
-        self.title("Vocabulary Statistics")
-        self.geometry("900x640")
+        self.title("Vocabulary statistics")
+        qtheme.dialog_size(self, 900, 760, 700, 420)
         self.stats = stats
         self._build_ui()
+        qtheme.bind_keys(self, self.destroy)
 
     def _build_ui(self):
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
         top = ttk.Frame(self, padding=10)
         top.pack(fill=tk.X)
         metrics = [
@@ -6701,48 +7218,59 @@ class KWICSettingsWindow(tk.Toplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.parent = parent
-        self.title("KWIC Settings")
-        self.geometry("560x640")
+        self.title("Concordance settings (KWIC)")
         self.pos_vars = {}
+        qtheme.dialog_size(self, 560, 620, 480, 420)
         self._build_ui()
+        qtheme.bind_keys(self, self.destroy, primary=self.apply)
         self.transient(parent)
         self.grab_set()
 
     def _build_ui(self):
-        outer = ttk.Frame(self, padding=12)
-        outer.pack(fill=tk.BOTH, expand=True)
-        grid = ttk.Frame(outer)
-        grid.pack(fill=tk.X)
+        actions = qtheme.button_bar(self)
+        ttk.Button(actions, text="Apply", style="Primary.TButton", command=self.apply).pack(side=tk.RIGHT)
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=(0, qtheme.SP_SM))
 
+        body = qtheme.ScrollableFrame(self)
+        body.pack(fill=tk.BOTH, expand=True)
+        outer = ttk.Frame(body.inner, padding=qtheme.SP_MD)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        basic = qtheme.section(outer, "Search and display", hint="What counts as a hit and how hits are shown.")
+        basic.pack(fill=tk.X)
+        grid = basic.body
         fields = [
-            ("Search target", "target", self.parent.kwic_target_var, ["raw text", "surface", "lemma", "normalized", "POS", "conjugation type", "conjugation form"]),
-            ("Search mode", "mode", self.parent.kwic_match_mode_var, ["literal", "regex", "complete match", "partial match", "forward match", "backward match"]),
-            ("Context", "context", self.parent.context_mode_var, ["Characters", "Tokens", "Sentence", "Paragraph", "Selected unit"]),
-            ("Unit", "unit", self.parent.analysis_unit_var, ANALYSIS_UNIT_TYPES),
-            ("Sort", "sort", self.parent.kwic_sort_var, ["document order", "title", "author", "keyword", "L1", "L2", "L3", "L4", "L5", "R1", "R2", "R3", "R4", "R5"]),
+            ("Search target", "target", self.parent.kwic_target_var, ["raw text", "surface", "lemma", "normalized", "POS", "conjugation type", "conjugation form"], "The text the term is matched against."),
+            ("Search mode", "mode", self.parent.kwic_match_mode_var, ["literal", "regex", "complete match", "partial match", "forward match", "backward match"], "How the term must match."),
+            ("Context kind", "context", self.parent.context_mode_var, ["Characters", "Tokens", "Sentence", "Paragraph", "Selected unit"], "How much text is shown around a hit."),
+            ("Unit", "unit", self.parent.analysis_unit_var, ANALYSIS_UNIT_TYPES, "The piece of text searched as one item."),
+            ("Sort", "sort", self.parent.kwic_sort_var, ["document order", "title", "author", "keyword", "L1", "L2", "L3", "L4", "L5", "R1", "R2", "R3", "R4", "R5"], "The order of the hits."),
         ]
         self.vars = {}
-        for row, (label, key, parent_var, values) in enumerate(fields):
-            ttk.Label(grid, text=label).grid(row=row, column=0, sticky=tk.W, pady=4)
+        for row, (label, key, parent_var, values, hint) in enumerate(fields):
             var = tk.StringVar(value=parent_var.get())
             self.vars[key] = var
-            ttk.Combobox(grid, textvariable=var, values=values, state="readonly", width=24).grid(row=row, column=1, sticky=tk.W, pady=4)
+            qtheme.field(
+                grid, label,
+                lambda row, var=var, values=values: ttk.Combobox(row, textvariable=var, values=values, state="readonly", width=24),
+                hint=hint, hint_style="CardHint.TLabel", style="CardMuted.TLabel",
+            ).pack(fill=tk.X, pady=qtheme.SP_XS)
 
         self.exclude_var = tk.BooleanVar(value=self.parent.exclude_references_var.get())
-        ttk.Checkbutton(grid, text="Exclude references", variable=self.exclude_var).grid(row=len(fields), column=1, sticky=tk.W, pady=4)
+        ttk.Checkbutton(grid, text="Exclude references", variable=self.exclude_var, style="Card.TCheckbutton").pack(
+            anchor="w", pady=(qtheme.SP_SM, 0)
+        )
 
-        pos_frame = ttk.LabelFrame(outer, text="POS filter", padding=8)
-        pos_frame.pack(fill=tk.BOTH, expand=True, pady=(12, 8))
+        advanced = qtheme.section(outer, "Advanced: word types (POS)", hint="POS = part of speech. Only hits whose word is one of the checked types are shown.")
+        advanced.pack(fill=tk.X, pady=(qtheme.SP_MD, 0))
+        pos_frame = advanced.body
         selected = set(self.parent.kwic_pos_filter or POS_CATEGORIES)
         for index, pos in enumerate(POS_CATEGORIES):
             var = tk.BooleanVar(value=pos in selected)
             self.pos_vars[pos] = var
-            ttk.Checkbutton(pos_frame, text=pos, variable=var).grid(row=index // 3, column=index % 3, sticky=tk.W, padx=(0, 16), pady=2)
-
-        actions = ttk.Frame(outer)
-        actions.pack(fill=tk.X)
-        ttk.Button(actions, text="Apply", command=self.apply).pack(side=tk.RIGHT)
-        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=(0, 6))
+            ttk.Checkbutton(pos_frame, text=pos, variable=var, style="Card.TCheckbutton").grid(
+                row=index // 3, column=index % 3, sticky=tk.W, padx=(0, qtheme.SP_LG), pady=qtheme.SP_XS
+            )
 
     def apply(self):
         self.parent.kwic_target_var.set(self.vars["target"].get())
@@ -6758,38 +7286,33 @@ class KWICSettingsWindow(tk.Toplevel):
 class FrequencyWindow(tk.Toplevel):
     def __init__(self, parent, title, rows):
         super().__init__(parent)
-        self.title(f"Term Frequency - {title}")
-        self.geometry("520x700")
+        self.title(f"Term frequency - {title}")
         self.rows = rows
+        qtheme.dialog_size(self, 520, 760, 420, 360)
         self._build_ui(title)
+        qtheme.bind_keys(self, self.destroy)
 
     def _build_ui(self, title):
-        toolbar = ttk.Frame(self, padding=8)
-        toolbar.pack(fill=tk.X)
-        ttk.Label(toolbar, text=title).pack(side=tk.LEFT)
-        ttk.Button(toolbar, text="Export CSV", command=self.export_csv).pack(side=tk.RIGHT)
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(footer, text="Export CSV…", command=self.export_csv).pack(side=tk.RIGHT, padx=(0, qtheme.SP_SM))
+        ttk.Label(self, text=title, style="Heading.TLabel", padding=(qtheme.SP_MD, qtheme.SP_MD, qtheme.SP_MD, 0)).pack(anchor="w")
 
-        columns = ("rank", "term", "frequency", "df")
-        tree = ttk.Treeview(self, columns=columns, show="headings")
+        tree = qtheme.table(
+            self, ("rank", "term", "frequency", "df"),
+            headings={"rank": "#", "term": "Term", "frequency": "Frequency", "df": "DF (cases)"},
+            widths={"rank": 50, "term": 300, "frequency": 120, "df": 90},
+        )
         self.tree = tree
-        tree.heading("rank", text="#")
-        tree.heading("term", text="Term")
-        tree.heading("frequency", text="Frequency")
-        tree.heading("df", text="DF (cases)")
-        tree.column("rank", width=50, anchor=tk.CENTER)
-        tree.column("term", width=300, anchor=tk.W)
-        tree.column("frequency", width=120, anchor=tk.E)
-        tree.column("df", width=90, anchor=tk.E)
-
-        scroll = ttk.Scrollbar(self, orient=tk.VERTICAL, command=tree.yview)
-        tree.configure(yscrollcommand=scroll.set)
-        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 8))
-        scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 8), pady=(0, 8))
-
+        tree.column("rank", anchor=tk.CENTER)
+        tree.column("frequency", anchor=tk.E)
+        tree.column("df", anchor=tk.E)
+        tree.container.pack(fill=tk.BOTH, expand=True, padx=qtheme.SP_MD, pady=(qtheme.SP_SM, qtheme.SP_MD))
         for rank, row in enumerate(self.rows, start=1):
             term, frequency = row[0], row[1]
             df = row[2] if len(row) > 2 else ""
             tree.insert("", tk.END, values=(rank, term, frequency, df))
+        qtheme.restripe(tree)
 
     def export_csv(self):
         output_path = filedialog.asksaveasfilename(
@@ -6809,60 +7332,55 @@ class CollocateWindow(tk.Toplevel):
     def __init__(self, parent, term, target_count, rows):
         super().__init__(parent)
         self.title(f"Collocates - {term}")
-        self.geometry("620x700")
         self.rows = rows
+        qtheme.dialog_size(self, 620, 760, 420, 360)
         self._build_ui(term, target_count)
+        qtheme.bind_keys(self, self.destroy)
 
     def _build_ui(self, term, target_count):
-        toolbar = ttk.Frame(self, padding=8)
-        toolbar.pack(fill=tk.X)
-        ttk.Label(toolbar, text=f"{term}: {target_count} hits").pack(side=tk.LEFT)
-        columns = ("rank", "term", "frequency")
-        tree = ttk.Treeview(self, columns=columns, show="headings")
-        tree.heading("rank", text="#")
-        tree.heading("term", text="Collocate")
-        tree.heading("frequency", text="Frequency")
-        tree.column("rank", width=50, anchor=tk.CENTER)
-        tree.column("term", width=360, anchor=tk.W)
-        tree.column("frequency", width=120, anchor=tk.E)
-        tree.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Label(self, text=f"{term}: {target_count} hits", style="Heading.TLabel", padding=(qtheme.SP_MD, qtheme.SP_MD, qtheme.SP_MD, 0)).pack(anchor="w")
+        tree = qtheme.table(self, ("rank", "term", "frequency"),
+                            headings={"rank": "#", "term": "Collocate", "frequency": "Frequency"},
+                            widths={"rank": 50, "term": 360, "frequency": 120})
+        tree.column("rank", anchor=tk.CENTER)
+        tree.column("frequency", anchor=tk.E)
+        tree.container.pack(fill=tk.BOTH, expand=True, padx=qtheme.SP_MD, pady=(qtheme.SP_SM, qtheme.SP_MD))
         for rank, (term, frequency) in enumerate(self.rows, start=1):
             tree.insert("", tk.END, values=(rank, term, frequency))
+        qtheme.restripe(tree)
 
 
 class KeywordComparisonWindow(tk.Toplevel):
     def __init__(self, parent, title, rows):
         super().__init__(parent)
-        self.title(f"Subcorpus Keywords - {title}")
-        self.geometry("780x700")
+        self.title(f"Subcorpus keywords - {title}")
         self.rows = rows
+        qtheme.dialog_size(self, 780, 760, 560, 360)
         self._build_ui(title)
+        qtheme.bind_keys(self, self.destroy)
 
     def _build_ui(self, title):
-        toolbar = ttk.Frame(self, padding=8)
-        toolbar.pack(fill=tk.X)
-        ttk.Label(toolbar, text=title).pack(side=tk.LEFT)
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Label(self, text=title, style="Heading.TLabel", padding=(qtheme.SP_MD, qtheme.SP_MD, qtheme.SP_MD, 0)).pack(anchor="w")
+        ttk.Label(self, text="Log likelihood: how strongly a word stands out in this scope against the rest (higher = more distinctive). Ratio: its relative frequency in the scope divided by that in the rest.",
+                  style="Hint.TLabel", wraplength=720, padding=(qtheme.SP_MD, 0)).pack(anchor="w")
         columns = ("rank", "term", "focus", "reference", "ll", "ratio")
-        tree = ttk.Treeview(self, columns=columns, show="headings")
-        headings = {
-            "rank": "#",
-            "term": "Keyword",
-            "focus": "Focus",
-            "reference": "Reference",
-            "ll": "Log likelihood",
-            "ratio": "Ratio",
-        }
-        for column, text in headings.items():
-            tree.heading(column, text=text)
-        tree.column("rank", width=50, anchor=tk.CENTER)
-        tree.column("term", width=260, anchor=tk.W)
-        tree.column("focus", width=90, anchor=tk.E)
-        tree.column("reference", width=90, anchor=tk.E)
-        tree.column("ll", width=120, anchor=tk.E)
-        tree.column("ratio", width=90, anchor=tk.E)
-        tree.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        tree = qtheme.table(
+            self, columns,
+            headings={"rank": "#", "term": "Keyword", "focus": "Focus", "reference": "Reference",
+                      "ll": "Log likelihood", "ratio": "Ratio"},
+            widths={"rank": 50, "term": 260, "focus": 90, "reference": 90, "ll": 120, "ratio": 90},
+        )
+        tree.column("rank", anchor=tk.CENTER)
+        for column in ("focus", "reference", "ll", "ratio"):
+            tree.column(column, anchor=tk.E)
+        tree.container.pack(fill=tk.BOTH, expand=True, padx=qtheme.SP_MD, pady=(qtheme.SP_SM, qtheme.SP_MD))
         for rank, (term, focus, reference, score, ratio) in enumerate(self.rows, start=1):
             tree.insert("", tk.END, values=(rank, term, focus, reference, f"{score:.3f}", f"{ratio:.3f}"))
+        qtheme.restripe(tree)
 
 
 class TXTImportSettingsWindow(tk.Toplevel):
@@ -6872,77 +7390,75 @@ class TXTImportSettingsWindow(tk.Toplevel):
         super().__init__(parent)
         self.parent = parent
         self.paths = [Path(path) for path in paths]
-        self.title("TXT Corpus Tags")
-        self.geometry("980x680")
+        self.title("TXT corpus tags")
         self.body_vars = {}
+        qtheme.dialog_size(self, 980, 780, 640, 420)
         self._build_ui()
         self.refresh_sample()
+        qtheme.bind_keys(self, self.destroy, primary=self.apply)
         self.transient(parent)
         self.grab_set()
 
     def _build_ui(self):
-        top = ttk.Frame(self, padding=10)
+        actions = qtheme.button_bar(self)
+        ttk.Button(actions, text="Add TXT", style="Primary.TButton", command=self.apply).pack(side=tk.RIGHT)
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=(0, qtheme.SP_SM))
+
+        body = qtheme.ScrollableFrame(self)
+        body.pack(fill=tk.BOTH, expand=True)
+        outer = ttk.Frame(body.inner, padding=qtheme.SP_MD)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        top = ttk.Frame(outer)
         top.pack(fill=tk.X)
-        ttk.Label(top, text=f"{len(self.paths)} TXT file(s) selected").pack(side=tk.LEFT)
+        ttk.Label(top, text=f"{len(self.paths)} TXT file(s) selected", style="Heading.TLabel").pack(side=tk.LEFT)
         self.encoding_var = tk.StringVar(value="")
-        ttk.Label(top, textvariable=self.encoding_var, foreground="#555555").pack(side=tk.LEFT, padx=(16, 0))
+        ttk.Label(top, textvariable=self.encoding_var, style="Muted.TLabel").pack(side=tk.LEFT, padx=(qtheme.SP_LG, 0))
 
-        controls = ttk.Frame(self, padding=(10, 0, 10, 8))
-        controls.pack(fill=tk.X)
-        ttk.Label(controls, text="Date tag").grid(row=0, column=0, sticky=tk.W, padx=(0, 6), pady=4)
+        basic = qtheme.section(outer, "Tags", hint="A tag is a line that starts with the tag name in the file, e.g. H1 = a top-level heading.")
+        basic.pack(fill=tk.X, pady=(qtheme.SP_MD, 0))
         self.date_tag_var = tk.StringVar(value=DEFAULT_TXT_PARSE_SETTINGS["date_tag"])
-        ttk.Combobox(controls, textvariable=self.date_tag_var, values=self.TAGS, state="readonly", width=8).grid(
-            row=0, column=1, sticky=tk.W, pady=4
-        )
-        ttk.Label(controls, text="Title tag").grid(row=0, column=2, sticky=tk.W, padx=(20, 6), pady=4)
+        qtheme.field(
+            basic.body, "Date tag",
+            lambda row: ttk.Combobox(row, textvariable=self.date_tag_var, values=self.TAGS, state="readonly", width=8),
+            hint="Line that holds the date.", hint_style="CardHint.TLabel", style="CardMuted.TLabel",
+        ).pack(fill=tk.X, pady=qtheme.SP_XS)
         self.title_tag_var = tk.StringVar(value=DEFAULT_TXT_PARSE_SETTINGS["title_tag"])
-        ttk.Combobox(controls, textvariable=self.title_tag_var, values=self.TAGS, state="readonly", width=8).grid(
-            row=0, column=3, sticky=tk.W, pady=4
-        )
-
-        body_frame = ttk.LabelFrame(controls, text="Body tags", padding=6)
-        body_frame.grid(row=1, column=0, columnspan=4, sticky=tk.W, pady=(8, 0))
+        qtheme.field(
+            basic.body, "Title tag",
+            lambda row: ttk.Combobox(row, textvariable=self.title_tag_var, values=self.TAGS, state="readonly", width=8),
+            hint="Line that holds the title.", hint_style="CardHint.TLabel", style="CardMuted.TLabel",
+        ).pack(fill=tk.X, pady=qtheme.SP_XS)
+        body_row = ttk.Frame(basic.body, style="Card.TFrame")
+        body_row.pack(fill=tk.X, pady=(qtheme.SP_SM, 0))
+        ttk.Label(body_row, text="Body tags", style="CardMuted.TLabel", width=18, anchor="w").pack(side=tk.LEFT)
         defaults = set(DEFAULT_TXT_PARSE_SETTINGS["body_tags"])
-        for index, tag in enumerate(self.TAGS):
+        for tag in self.TAGS:
             var = tk.BooleanVar(value=tag in defaults)
             self.body_vars[tag] = var
-            ttk.Checkbutton(body_frame, text=tag, variable=var, command=self.refresh_sample).grid(
-                row=0, column=index, sticky=tk.W, padx=(0, 12)
+            ttk.Checkbutton(body_row, text=tag, variable=var, command=self.refresh_sample, style="Card.TCheckbutton").pack(
+                side=tk.LEFT, padx=(0, qtheme.SP_MD)
             )
         self.date_tag_var.trace_add("write", lambda *_args: self.refresh_sample())
         self.title_tag_var.trace_add("write", lambda *_args: self.refresh_sample())
 
-        sample_frame = ttk.LabelFrame(self, text="Sample parsed documents", padding=8)
-        sample_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
-        columns = ("date", "title", "body")
-        self.sample_tree = ttk.Treeview(sample_frame, columns=columns, show="headings", height=8)
-        self.sample_tree.heading("date", text="Date")
-        self.sample_tree.heading("title", text="Title")
-        self.sample_tree.heading("body", text="Body sample")
-        self.sample_tree.column("date", width=100, anchor=tk.W)
-        self.sample_tree.column("title", width=300, anchor=tk.W)
-        self.sample_tree.column("body", width=520, anchor=tk.W)
-        sample_scroll = ttk.Scrollbar(sample_frame, orient=tk.VERTICAL, command=self.sample_tree.yview)
-        self.sample_tree.configure(yscrollcommand=sample_scroll.set)
-        self.sample_tree.grid(row=0, column=0, sticky="nsew")
-        sample_scroll.grid(row=0, column=1, sticky="ns")
-        sample_frame.rowconfigure(0, weight=1)
-        sample_frame.columnconfigure(0, weight=1)
+        preview = qtheme.section(outer, "Preview", hint="The first documents as they will be parsed.")
+        preview.pack(fill=tk.BOTH, expand=True, pady=(qtheme.SP_MD, 0))
+        self.sample_tree = qtheme.table(preview.body, ("date", "title", "body"),
+                                        headings={"date": "Date", "title": "Title", "body": "Body sample"},
+                                        widths={"date": 100, "title": 300, "body": 520}, height=6)
+        self.sample_tree.container.pack(fill=tk.BOTH, expand=True)
 
-        raw_frame = ttk.LabelFrame(self, text="Loaded text sample", padding=8)
-        raw_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
-        self.raw_text = tk.Text(raw_frame, height=8, wrap=tk.WORD)
+        advanced = qtheme.section(outer, "Advanced: text sample", hint="The beginning of the file as read, to check the encoding and the tags.")
+        advanced.pack(fill=tk.BOTH, expand=True, pady=(qtheme.SP_MD, 0))
+        raw_frame = advanced.body
+        self.raw_text = tk.Text(raw_frame, height=6, wrap=tk.WORD)
         raw_scroll = ttk.Scrollbar(raw_frame, orient=tk.VERTICAL, command=self.raw_text.yview)
         self.raw_text.configure(yscrollcommand=raw_scroll.set)
         self.raw_text.grid(row=0, column=0, sticky="nsew")
         raw_scroll.grid(row=0, column=1, sticky="ns")
         raw_frame.rowconfigure(0, weight=1)
         raw_frame.columnconfigure(0, weight=1)
-
-        actions = ttk.Frame(self, padding=(10, 0, 10, 10))
-        actions.pack(fill=tk.X)
-        ttk.Button(actions, text="Add TXT", command=self.apply).pack(side=tk.RIGHT)
-        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=(0, 6))
 
     def settings(self):
         return normalize_txt_parse_settings(
@@ -6970,6 +7486,7 @@ class TXTImportSettingsWindow(tk.Toplevel):
         self.encoding_var.set(f"Detected encoding: {encoding_label}")
         for sample in samples:
             self.sample_tree.insert("", tk.END, values=(sample["date"], sample["title"], sample["body"]))
+        qtheme.restripe(self.sample_tree)
         self.raw_text.delete("1.0", tk.END)
         self.raw_text.insert("1.0", raw)
 
@@ -6986,14 +7503,17 @@ class MetadataWindow(tk.Toplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.parent = parent
-        self.title("Metadata Management")
-        self.geometry("900x620")
+        self.title("Metadata management")
+        qtheme.dialog_size(self, 900, 760, 700, 420)
         self.rows = []
         self.selected_key = None
         self._build_ui()
         self.refresh()
+        qtheme.bind_keys(self, self.destroy)
 
     def _build_ui(self):
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
         main = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
         main.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
 
@@ -7008,23 +7528,27 @@ class MetadataWindow(tk.Toplevel):
         self.tree.heading("author", text="Author")
         self.tree.heading("pages", text="Indexed pages")
         self.tree.heading("body", text="Body")
-        self.tree.column("filename", width=210, anchor=tk.W)
+        self.tree.column("filename", width=170, anchor=tk.W)
         self.tree.column("date", width=80, anchor=tk.W)
-        self.tree.column("title", width=260, anchor=tk.W)
-        self.tree.column("author", width=180, anchor=tk.W)
+        self.tree.column("title", width=180, anchor=tk.W)
+        self.tree.column("author", width=140, anchor=tk.W)
         self.tree.column("pages", width=90, anchor=tk.E)
-        self.tree.column("body", width=300, anchor=tk.W)
+        self.tree.column("body", width=240, anchor=tk.W)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
 
         scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scroll.set)
+        x_scroll = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscrollcommand=scroll.set, xscrollcommand=x_scroll.set)
         self.tree.grid(row=0, column=0, sticky="nsew")
         scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
         table_frame.rowconfigure(0, weight=1)
         table_frame.columnconfigure(0, weight=1)
 
         edit_frame = ttk.Frame(main, padding=10)
         main.add(edit_frame, weight=2)
+        # Set after the window is mapped: the table's requested width would otherwise decide the split.
+        self.after_idle(lambda: main.sashpos(0, 560))
 
         ttk.Label(edit_frame, text="Publication name").pack(anchor=tk.W)
         self.title_var = tk.StringVar()
@@ -7039,10 +7563,10 @@ class MetadataWindow(tk.Toplevel):
         ttk.Entry(edit_frame, textvariable=self.date_var, state="readonly").pack(fill=tk.X, pady=(4, 12))
 
         ttk.Label(edit_frame, text="Body preview").pack(anchor=tk.W)
-        self.body_text = tk.Text(edit_frame, height=8, wrap=tk.WORD)
+        self.body_text = tk.Text(edit_frame, height=8, width=34, wrap=tk.WORD)
         self.body_text.pack(fill=tk.BOTH, expand=True, pady=(4, 12))
 
-        ttk.Button(edit_frame, text="Apply to Document", command=self.apply_metadata).pack(anchor=tk.W)
+        ttk.Button(edit_frame, text="Apply to document", style="Primary.TButton", command=self.apply_metadata).pack(anchor=tk.W)
         ttk.Button(edit_frame, text="Refresh", command=self.refresh).pack(anchor=tk.W, pady=(8, 0))
 
         self.status_var = tk.StringVar(value="")
@@ -7090,15 +7614,21 @@ class CompoundCandidateWindow(tk.Toplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.parent = parent
-        self.title("Compound Candidates")
-        self.geometry("980x680")
+        self.title("Compound candidates")
+        qtheme.dialog_size(self, 980, 760, 760, 420)
         self.candidates = []
         self.item_indexes = {}
         self.pos_vars = {}
         self._build_ui()
         self.refresh_candidates()
+        qtheme.bind_keys(self, self.destroy)
 
     def _build_ui(self):
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(footer, text="Add all visible", command=self.add_all).pack(side=tk.RIGHT, padx=(0, qtheme.SP_SM))
+        ttk.Button(footer, text="Add selected to join words", command=self.add_selected, style="Primary.TButton").pack(
+            side=tk.RIGHT, padx=(0, qtheme.SP_SM))
         controls = ttk.Frame(self, padding=8)
         controls.pack(fill=tk.X)
 
@@ -7117,8 +7647,6 @@ class CompoundCandidateWindow(tk.Toplevel):
         )
 
         ttk.Button(controls, text="Refresh", command=self.refresh_candidates).pack(side=tk.LEFT)
-        ttk.Button(controls, text="Add Selected to Join Words", command=self.add_selected).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(controls, text="Add All Visible", command=self.add_all).pack(side=tk.LEFT, padx=(6, 0))
 
         pos_frame = ttk.LabelFrame(self, text="Word types", padding=8)
         pos_frame.pack(fill=tk.X, padx=8, pady=(0, 8))
@@ -7218,17 +7746,20 @@ class CrossrefWindow(tk.Toplevel):
     def __init__(self, parent, totals, per_document, examples):
         super().__init__(parent)
         self.title("Crossref")
-        self.geometry("1000x720")
+        qtheme.dialog_size(self, 1000, 760, 800, 420)
         self.totals = totals
         self.per_document = per_document
         self.examples = examples
         self._build_ui()
+        qtheme.bind_keys(self, self.destroy)
 
     def _build_ui(self):
-        toolbar = ttk.Frame(self, padding=8)
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(footer, text="Export CSV…", command=self.export_csv).pack(side=tk.RIGHT, padx=(0, qtheme.SP_SM))
+        toolbar = ttk.Frame(self, padding=qtheme.SP_MD)
         toolbar.pack(fill=tk.X)
-        ttk.Label(toolbar, text="Citation name frequencies from reference sections").pack(side=tk.LEFT)
-        ttk.Button(toolbar, text="Export CSV", command=self.export_csv).pack(side=tk.RIGHT)
+        ttk.Label(toolbar, text="Citation name frequencies from reference sections", style="Heading.TLabel").pack(side=tk.LEFT)
 
         notebook = ttk.Notebook(self)
         notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
@@ -7294,92 +7825,74 @@ class TermFrequencySettingsWindow(tk.Toplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.parent = parent
-        self.title("Term Frequency Settings")
-        self.geometry("620x460")
+        self.title("Term frequency settings")
         self.pos_vars = {}
+        qtheme.dialog_size(self, 620, 740, 560, 420)
         self._build_ui()
+        qtheme.bind_keys(self, self.destroy, primary=self.show_frequency)
         self.transient(parent)
         self.grab_set()
 
     def _build_ui(self):
-        outer = ttk.Frame(self, padding=12)
+        actions = qtheme.button_bar(self)
+        ttk.Button(actions, text="Show frequency", style="Primary.TButton", command=self.show_frequency).pack(side=tk.RIGHT)
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=(0, qtheme.SP_SM))
+
+        body = qtheme.ScrollableFrame(self)
+        body.pack(fill=tk.BOTH, expand=True)
+        outer = ttk.Frame(body.inner, padding=qtheme.SP_MD)
         outer.pack(fill=tk.BOTH, expand=True)
 
-        grid = ttk.Frame(outer)
-        grid.pack(fill=tk.X)
-
-        ttk.Label(grid, text="Analyze level").grid(row=0, column=0, sticky=tk.W, pady=4)
+        basic = qtheme.section(outer, "Basic", hint="What to count and how to show it.")
+        basic.pack(fill=tk.X)
         self.analysis_level_var = tk.StringVar(value=self.parent.analysis_level_var.get())
-        ttk.Combobox(
-            grid,
-            textvariable=self.analysis_level_var,
-            values=["Corpus", "Selected document"],
-            state="readonly",
-            width=22,
-        ).grid(row=0, column=1, sticky=tk.W, pady=4)
-
-        ttk.Label(grid, text="Top terms").grid(row=1, column=0, sticky=tk.W, pady=4)
         self.top_terms_var = tk.IntVar(value=self.parent.top_terms_var.get())
-        ttk.Spinbox(
-            grid,
-            from_=10,
-            to=1000,
-            increment=10,
-            textvariable=self.top_terms_var,
-            width=10,
-        ).grid(row=1, column=1, sticky=tk.W, pady=4)
-
-        ttk.Label(grid, text="Analysis unit").grid(row=2, column=0, sticky=tk.W, pady=4)
-        self.analysis_unit_var = tk.StringVar(value=self.parent.analysis_unit_var.get())
-        ttk.Combobox(
-            grid,
-            textvariable=self.analysis_unit_var,
-            values=ANALYSIS_UNIT_TYPES,
-            state="readonly",
-            width=22,
-        ).grid(row=2, column=1, sticky=tk.W, pady=4)
-
-        ttk.Label(grid, text="Frequency mode").grid(row=3, column=0, sticky=tk.W, pady=4)
         self.frequency_mode_var = tk.StringVar(value=self.parent.frequency_mode_var.get())
-        ttk.Combobox(
-            grid,
-            textvariable=self.frequency_mode_var,
-            values=["Term frequency", "Document/unit frequency", "By POS"],
-            state="readonly",
-            width=22,
-        ).grid(row=3, column=1, sticky=tk.W, pady=4)
-        self.all_words_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(grid, text="All extracted words", variable=self.all_words_var).grid(row=4, column=1, sticky=tk.W, pady=4)
-        self.content_words_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(grid, text="Content words only", variable=self.content_words_var, command=self.select_content_from_toggle).grid(
-            row=5, column=1, sticky=tk.W, pady=4
-        )
+        qtheme.field(
+            basic.body, "Analyze level",
+            lambda row: ttk.Combobox(row, textvariable=self.analysis_level_var, values=["Corpus", "Selected document"], state="readonly", width=22),
+            hint="Whole corpus, or the selected source.", hint_style="CardHint.TLabel", style="CardMuted.TLabel",
+        ).pack(fill=tk.X, pady=qtheme.SP_XS)
+        qtheme.field(
+            basic.body, "Top terms",
+            lambda row: ttk.Spinbox(row, from_=10, to=1000, increment=10, textvariable=self.top_terms_var, width=10),
+            hint="How many terms are listed.", hint_style="CardHint.TLabel", style="CardMuted.TLabel",
+        ).pack(fill=tk.X, pady=qtheme.SP_XS)
+        qtheme.field(
+            basic.body, "Frequency mode",
+            lambda row: ttk.Combobox(row, textvariable=self.frequency_mode_var, values=["Term frequency", "Document/unit frequency", "By POS"], state="readonly", width=22),
+            hint="Occurrences, or in how many units the term appears.", hint_style="CardHint.TLabel", style="CardMuted.TLabel",
+        ).pack(fill=tk.X, pady=qtheme.SP_XS)
 
-        pos_frame = ttk.LabelFrame(outer, text="Word types from tokenizer", padding=10)
-        pos_frame.pack(fill=tk.BOTH, expand=True, pady=(12, 8))
+        self.content_words_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(basic.body, text="Content words only", variable=self.content_words_var,
+                        command=self.select_content_from_toggle, style="Card.TCheckbutton").pack(anchor="w", pady=(qtheme.SP_SM, 0))
+        types = qtheme.section(basic.body, "Word types from tokenizer", hint="Tick the word types (part of speech) to count.")
+        types.pack(fill=tk.X, pady=(qtheme.SP_SM, 0))
         selected = set(self.parent.termfreq_pos_filter or DEFAULT_TERM_FREQUENCY_POS)
         for index, pos in enumerate(POS_CATEGORIES):
             var = tk.BooleanVar(value=pos in selected)
             self.pos_vars[pos] = var
-            ttk.Checkbutton(pos_frame, text=pos, variable=var).grid(
-                row=index // 3,
-                column=index % 3,
-                sticky=tk.W,
-                padx=(0, 18),
-                pady=3,
+            ttk.Checkbutton(types.body, text=pos, variable=var, style="Card.TCheckbutton").grid(
+                row=index // 3, column=index % 3, sticky=tk.W, padx=(0, qtheme.SP_LG), pady=qtheme.SP_XS
             )
+        pos_buttons = ttk.Frame(types.body, style="Card.TFrame")
+        pos_buttons.grid(row=len(POS_CATEGORIES) // 3 + 1, column=0, columnspan=3, sticky=tk.W, pady=(qtheme.SP_SM, 0))
+        ttk.Button(pos_buttons, text="Content words", command=self.select_content_pos).pack(side=tk.LEFT)
+        ttk.Button(pos_buttons, text="All", command=self.select_all_pos).pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
+        ttk.Button(pos_buttons, text="None", command=self.clear_pos).pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
 
-        pos_buttons = ttk.Frame(outer)
-        pos_buttons.pack(fill=tk.X)
-        ttk.Button(pos_buttons, text="Content Words", command=self.select_content_pos).pack(side=tk.LEFT)
-        ttk.Button(pos_buttons, text="All", command=self.select_all_pos).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(pos_buttons, text="None", command=self.clear_pos).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(pos_buttons, text="Top 150", command=lambda: self.top_terms_var.set(150)).pack(side=tk.LEFT, padx=(6, 0))
-
-        actions = ttk.Frame(outer)
-        actions.pack(fill=tk.X, pady=(12, 0))
-        ttk.Button(actions, text="Show Frequency", command=self.show_frequency).pack(side=tk.RIGHT)
-        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=(0, 6))
+        advanced = qtheme.section(outer, "Advanced", hint="Rarely needed: the unit and the raw extracted words.")
+        advanced.pack(fill=tk.X, pady=(qtheme.SP_MD, 0))
+        self.analysis_unit_var = tk.StringVar(value=self.parent.analysis_unit_var.get())
+        qtheme.field(
+            advanced.body, "Analysis unit",
+            lambda row: ttk.Combobox(row, textvariable=self.analysis_unit_var, values=ANALYSIS_UNIT_TYPES, state="readonly", width=22),
+            hint="The piece of text counted as one unit.", hint_style="CardHint.TLabel", style="CardMuted.TLabel",
+        ).pack(fill=tk.X, pady=qtheme.SP_XS)
+        self.all_words_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(advanced.body, text="All extracted words (including those not in the word types above)",
+                        variable=self.all_words_var, style="Card.TCheckbutton").pack(anchor="w", pady=(qtheme.SP_SM, 0))
 
     def select_content_pos(self):
         selected = set(DEFAULT_TERM_FREQUENCY_POS)
@@ -7421,136 +7934,105 @@ class CooccurrenceSettingsWindow(tk.Toplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.parent = parent
-        self.title("Co-occurrence Settings")
-        self.geometry("860x920")
-        self.resizable(True, True)
+        self.title("Co-occurrence network settings (QWIK)")
         self.pos_vars = {}
+        qtheme.dialog_size(self, 860, 780, 720, 480)
+        self.resizable(True, True)
         self._build_ui()
+        qtheme.bind_keys(self, self.destroy, primary=self.create_network)
         self.transient(parent)
         self.grab_set()
 
     def _build_ui(self):
-        outer = ttk.Frame(self, padding=12)
+        actions = qtheme.button_bar(self)
+        ttk.Button(actions, text="Create network", style="Primary.TButton", command=self.create_network).pack(side=tk.RIGHT)
+        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=(0, qtheme.SP_SM))
+
+        body = qtheme.ScrollableFrame(self)
+        body.pack(fill=tk.BOTH, expand=True)
+        outer = ttk.Frame(body.inner, padding=qtheme.SP_MD)
         outer.pack(fill=tk.BOTH, expand=True)
 
-        grid = ttk.Frame(outer)
-        grid.pack(fill=tk.X)
-
-        ttk.Label(grid, text="Analyze level").grid(row=0, column=0, sticky=tk.W, pady=4)
+        basic = qtheme.section(outer, "Basic", hint="Which words are linked, and how strong a link must be.")
+        basic.pack(fill=tk.X)
         self.analysis_level_var = tk.StringVar(value=self.parent.analysis_level_var.get())
-        ttk.Combobox(
-            grid,
-            textvariable=self.analysis_level_var,
-            values=["Corpus", "Selected document"],
-            state="readonly",
-            width=22,
-        ).grid(row=0, column=1, sticky=tk.W, pady=4)
-
-        ttk.Label(grid, text="Metric").grid(row=1, column=0, sticky=tk.W, pady=4)
         self.metric_var = tk.StringVar(value=self.parent.cooc_metric_var.get())
-        ttk.Combobox(
-            grid,
-            textvariable=self.metric_var,
-            values=COOCCURRENCE_METRICS,
-            state="readonly",
-            width=22,
-        ).grid(row=1, column=1, sticky=tk.W, pady=4)
-
-        ttk.Label(grid, text="Co-occurrence unit").grid(row=2, column=0, sticky=tk.W, pady=4)
         self.unit_var = tk.StringVar(value=self.parent.cooc_unit_var.get())
-        ttk.Combobox(
-            grid,
-            textvariable=self.unit_var,
-            values=["Sliding window"] + ANALYSIS_UNIT_TYPES,
-            state="readonly",
-            width=22,
-        ).grid(row=2, column=1, sticky=tk.W, pady=4)
-
-        numeric_specs = [
-            ("Top terms", "top_terms", self.parent.top_terms_var.get(), 10, 500, 10),
-            ("Visible edges", "top_edges", self.parent.top_edges_var.get(), 10, 2000, 10),
-            ("Min score", "min_score", self.parent.min_jaccard_var.get(), -10.0, 10.0, 0.01),
-            ("Min co-occurrences", "min_cooccurrences", self.parent.min_cooc_var.get(), 1, 100, 1),
-            ("Min term frequency", "min_term_count", self.parent.min_term_count_var.get(), 1, 500, 1),
-            ("Max term frequency (0 = no limit)", "max_term_count", self.parent.max_term_count_var.get(), 0, 100000, 10),
-            ("Min analysis-unit frequency", "min_unit_count", self.parent.min_unit_count_var.get(), 1, 100000, 1),
-            ("Max analysis-unit frequency (0 = no limit)", "max_unit_count", self.parent.max_unit_count_var.get(), 0, 100000, 10),
-            ("Ignore most frequent terms", "ignore_top_terms", self.parent.ignore_top_terms_var.get(), 0, 500, 1),
-            ("Max term coverage %", "max_term_percent", self.parent.max_term_percent_var.get(), 1.0, 100.0, 5.0),
-            ("Window size", "window_size", self.parent.cooc_window_var.get(), 20, 1000, 20),
-        ]
         self.numeric_vars = {}
-        for row, (label, key, value, from_value, to_value, increment) in enumerate(numeric_specs, start=3):
-            ttk.Label(grid, text=label).grid(row=row, column=0, sticky=tk.W, pady=4)
+
+        def combo(key_var, values, width=22):
+            return lambda row: ttk.Combobox(row, textvariable=key_var, values=values, state="readonly", width=width)
+
+        def spin(key, label, value, from_value, to_value, increment):
             var = tk.DoubleVar(value=value) if isinstance(value, float) else tk.IntVar(value=value)
             self.numeric_vars[key] = var
-            ttk.Spinbox(
-                grid,
-                from_=from_value,
-                to=to_value,
-                increment=increment,
-                textvariable=var,
-                width=10,
-            ).grid(row=row, column=1, sticky=tk.W, pady=4)
+            return lambda row: ttk.Spinbox(row, from_=from_value, to=to_value, increment=increment, textvariable=var, width=10)
 
-        grid.columnconfigure(1, weight=1)
+        basic_rows = [
+            ("Analyze level", combo(self.analysis_level_var, ["Corpus", "Selected document"]), "Whole corpus, or the selected source."),
+            ("Metric", combo(self.metric_var, COOCCURRENCE_METRICS), "How the link strength is calculated."),
+            ("Co-occurrence unit", combo(self.unit_var, ["Sliding window"] + ANALYSIS_UNIT_TYPES), "Where two words count as close."),
+            ("Top terms", spin("top_terms", "Top terms", self.parent.top_terms_var.get(), 10, 500, 10), "Number of words in the network."),
+            ("Visible edges", spin("top_edges", "Visible edges", self.parent.top_edges_var.get(), 10, 2000, 10), "Strongest links to draw."),
+            ("Min co-occurrences", spin("min_cooccurrences", "Min co-occurrences", self.parent.min_cooc_var.get(), 1, 100, 1), "A pair must occur together at least this often."),
+            ("Min score", spin("min_score", "Min score", self.parent.min_jaccard_var.get(), -10.0, 10.0, 0.01), "Lowest link strength to draw."),
+        ]
+        for label, factory, hint in basic_rows:
+            qtheme.field(basic.body, label, factory, hint=hint, hint_style="CardHint.TLabel", style="CardMuted.TLabel").pack(
+                fill=tk.X, pady=qtheme.SP_XS
+            )
+        types = qtheme.section(basic.body, "Word types from tokenizer", hint="Tick the word types (part of speech) to link.")
+        types.pack(fill=tk.X, pady=(qtheme.SP_SM, 0))
+        selected = set(self.parent.cooc_pos_filter or DEFAULT_COOCCURRENCE_POS)
+        for index, pos in enumerate(POS_CATEGORIES):
+            var = tk.BooleanVar(value=pos in selected)
+            self.pos_vars[pos] = var
+            ttk.Checkbutton(types.body, text=pos, variable=var, style="Card.TCheckbutton").grid(
+                row=index // 3, column=index % 3, sticky=tk.W, padx=(0, qtheme.SP_LG), pady=qtheme.SP_XS
+            )
+        pos_buttons = ttk.Frame(types.body, style="Card.TFrame")
+        pos_buttons.grid(row=len(POS_CATEGORIES) // 3 + 1, column=0, columnspan=3, sticky=tk.W, pady=(qtheme.SP_SM, 0))
+        ttk.Button(pos_buttons, text="Content words", command=self.select_content_pos).pack(side=tk.LEFT)
+        ttk.Button(pos_buttons, text="All", command=self.select_all_pos).pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
+        ttk.Button(pos_buttons, text="None", command=self.clear_pos).pack(side=tk.LEFT, padx=(qtheme.SP_SM, 0))
 
-        network_frame = ttk.LabelFrame(outer, text="Network display", padding=8)
-        network_frame.pack(fill=tk.X, pady=(12, 0))
-        ttk.Label(network_frame, text="Color / grouping").grid(row=0, column=0, sticky=tk.W, pady=3)
+        advanced = qtheme.section(outer, "Advanced", hint="Frequency limits, layout and display. Change only with a reason.")
+        advanced.pack(fill=tk.X, pady=(qtheme.SP_MD, 0))
+        rare_rows = [
+            ("Min term frequency", spin("min_term_count", "", self.parent.min_term_count_var.get(), 1, 500, 1), "Words rarer than this are left out."),
+            ("Max term frequency", spin("max_term_count", "", self.parent.max_term_count_var.get(), 0, 100000, 10), "0 = no limit."),
+            ("Min unit frequency", spin("min_unit_count", "", self.parent.min_unit_count_var.get(), 1, 100000, 1), "Units in which a word must occur."),
+            ("Max unit frequency", spin("max_unit_count", "", self.parent.max_unit_count_var.get(), 0, 100000, 10), "0 = no limit."),
+            ("Ignore most frequent terms", spin("ignore_top_terms", "", self.parent.ignore_top_terms_var.get(), 0, 500, 1), "Skip this many of the most frequent words."),
+            ("Max term coverage %", spin("max_term_percent", "", self.parent.max_term_percent_var.get(), 1.0, 100.0, 5.0), "Drop words found in more than this share of units."),
+            ("Window size", spin("window_size", "", self.parent.cooc_window_var.get(), 20, 1000, 20), "Tokens per window (sliding window unit)."),
+        ]
+        for label, factory, hint in rare_rows:
+            qtheme.field(advanced.body, label, factory, hint=hint, hint_style="CardHint.TLabel", style="CardMuted.TLabel").pack(
+                fill=tk.X, pady=qtheme.SP_XS
+            )
+        network = qtheme.section(advanced.body, "Network display", hint="Colours and drawing options.")
+        network.pack(fill=tk.X, pady=(qtheme.SP_SM, 0))
         self.color_mode_var = tk.StringVar(value=self.parent.network_color_mode_var.get())
-        ttk.Combobox(
-            network_frame,
-            textvariable=self.color_mode_var,
-            values=NETWORK_COLOR_MODES,
-            state="readonly",
-            width=28,
-        ).grid(row=0, column=1, sticky=tk.W, pady=3)
+        qtheme.field(network.body, "Colour / grouping",
+                     combo(self.color_mode_var, NETWORK_COLOR_MODES, width=28), hint="How nodes are coloured.",
+                     hint_style="CardHint.TLabel", style="CardMuted.TLabel").pack(fill=tk.X, pady=qtheme.SP_XS)
         self.edge_width_var = tk.BooleanVar(value=self.parent.network_edge_width_var.get())
         self.edge_labels_var = tk.BooleanVar(value=self.parent.network_edge_labels_var.get())
         self.mst_highlight_var = tk.BooleanVar(value=self.parent.network_mst_highlight_var.get())
         self.mst_only_var = tk.BooleanVar(value=self.parent.network_mst_only_var.get())
         self.small_nodes_var = tk.BooleanVar(value=self.parent.network_small_nodes_var.get())
-        ttk.Checkbutton(network_frame, text="Strong edges are thicker", variable=self.edge_width_var).grid(
-            row=1, column=0, sticky=tk.W, pady=3
-        )
-        ttk.Checkbutton(network_frame, text="Show edge coefficients", variable=self.edge_labels_var).grid(
-            row=1, column=1, sticky=tk.W, pady=3
-        )
-        ttk.Checkbutton(network_frame, text="Highlight Prim minimum spanning tree", variable=self.mst_highlight_var).grid(
-            row=2, column=0, sticky=tk.W, pady=3
-        )
-        ttk.Checkbutton(network_frame, text="Draw MST only", variable=self.mst_only_var).grid(
-            row=2, column=1, sticky=tk.W, pady=3
-        )
-        ttk.Checkbutton(network_frame, text="Use small circles for nodes", variable=self.small_nodes_var).grid(
-            row=3, column=0, sticky=tk.W, pady=3
-        )
-
-        pos_frame = ttk.LabelFrame(outer, text="Word types from tokenizer", padding=10)
-        pos_frame.pack(fill=tk.BOTH, expand=True, pady=(12, 8))
-        selected = set(self.parent.cooc_pos_filter or DEFAULT_COOCCURRENCE_POS)
-        for index, pos in enumerate(POS_CATEGORIES):
-            var = tk.BooleanVar(value=pos in selected)
-            self.pos_vars[pos] = var
-            ttk.Checkbutton(pos_frame, text=pos, variable=var).grid(
-                row=index // 3,
-                column=index % 3,
-                sticky=tk.W,
-                padx=(0, 18),
-                pady=3,
+        checks = [
+            ("Strong edges are thicker", self.edge_width_var), ("Show edge coefficients", self.edge_labels_var),
+            ("Highlight Prim minimum spanning tree", self.mst_highlight_var), ("Draw MST only", self.mst_only_var),
+            ("Use small circles for nodes", self.small_nodes_var),
+        ]
+        checks_frame = ttk.Frame(network.body, style="Card.TFrame")
+        checks_frame.pack(fill=tk.X, pady=(qtheme.SP_SM, 0))
+        for index, (text, var) in enumerate(checks):
+            ttk.Checkbutton(checks_frame, text=text, variable=var, style="Card.TCheckbutton").grid(
+                row=index // 2, column=index % 2, sticky=tk.W, padx=(0, qtheme.SP_LG), pady=qtheme.SP_XS
             )
-
-        pos_buttons = ttk.Frame(outer)
-        pos_buttons.pack(fill=tk.X)
-        ttk.Button(pos_buttons, text="Content Words", command=self.select_content_pos).pack(side=tk.LEFT)
-        ttk.Button(pos_buttons, text="All", command=self.select_all_pos).pack(side=tk.LEFT, padx=(6, 0))
-        ttk.Button(pos_buttons, text="None", command=self.clear_pos).pack(side=tk.LEFT, padx=(6, 0))
-
-        actions = ttk.Frame(outer)
-        actions.pack(fill=tk.X, pady=(12, 0))
-        ttk.Button(actions, text="Create Network", command=self.create_network).pack(side=tk.RIGHT)
-        ttk.Button(actions, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=(0, 6))
 
     def select_content_pos(self):
         selected = set(DEFAULT_COOCCURRENCE_POS)
@@ -7603,12 +8085,13 @@ class CooccurrenceSettingsWindow(tk.Toplevel):
 class CodeFrequencyWindow(tk.Toplevel):
     def __init__(self, parent, title, table, code_names, codebook_format=None):
         super().__init__(parent)
-        self.title(f"Code Frequency - {title}")
-        self.geometry("900x700")
+        self.title(f"Code frequency - {title}")
+        qtheme.dialog_size(self, 900, 760, 640, 420)
         self.table = table
         self.code_names = list(code_names)
         self.codebook_format = codebook_format or qcoding.LIST_FORMAT
         self._build_ui(title)
+        qtheme.bind_keys(self, self.destroy)
 
     @property
     def is_list(self):
@@ -7625,21 +8108,23 @@ class CodeFrequencyWindow(tk.Toplevel):
         return list(self.code_names)
 
     def _build_ui(self, title):
-        toolbar = ttk.Frame(self, padding=8)
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(footer, text="Export per document CSV…", command=self.export_per_document_csv).pack(
+            side=tk.RIGHT, padx=(0, qtheme.SP_SM))
+        ttk.Button(footer, text="Export totals CSV…", command=self.export_totals_csv).pack(
+            side=tk.RIGHT, padx=(0, qtheme.SP_SM))
+
+        toolbar = ttk.Frame(self, padding=(qtheme.SP_MD, qtheme.SP_MD, qtheme.SP_MD, 0))
         toolbar.pack(fill=tk.X)
-        ttk.Label(toolbar, text=title).pack(side=tk.LEFT)
-        ttk.Label(toolbar, text=f"N = {self.table.total_units}").pack(side=tk.LEFT, padx=(12, 0))
+        ttk.Label(toolbar, text=title, style="Heading.TLabel").pack(side=tk.LEFT)
+        ttk.Label(toolbar, text=f"N = {self.table.total_units}", style="Muted.TLabel").pack(side=tk.LEFT, padx=(qtheme.SP_MD, 0))
         note = getattr(self.table, "note", "")
         if note:
-            ttk.Label(toolbar, text=note).pack(side=tk.LEFT, padx=(12, 0))
-        ttk.Button(toolbar, text="Export Totals CSV", command=self.export_totals_csv).pack(side=tk.RIGHT)
-        ttk.Button(toolbar, text="Export Per Document CSV", command=self.export_per_document_csv).pack(
-            side=tk.RIGHT,
-            padx=(0, 6),
-        )
+            ttk.Label(toolbar, text=note, style="Muted.TLabel").pack(side=tk.LEFT, padx=(qtheme.SP_MD, 0))
 
         notebook = ttk.Notebook(self)
-        notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        notebook.pack(fill=tk.BOTH, expand=True, padx=qtheme.SP_MD, pady=qtheme.SP_MD)
 
         totals_frame = ttk.Frame(notebook)
         docs_frame = ttk.Frame(notebook)
@@ -7647,13 +8132,12 @@ class CodeFrequencyWindow(tk.Toplevel):
         notebook.add(docs_frame, text="Per document")
 
         columns = ("code", "units", "percent", "hits") if self.is_list else ("code", "units", "percent")
-        self.total_tree = ttk.Treeview(totals_frame, columns=columns, show="headings")
         headings = {"code": "Code", "units": "Units", "percent": "Percent", "hits": "Hits"}
         widths = {"code": 380, "units": 110, "percent": 110, "hits": 110}
+        self.total_tree = qtheme.table(totals_frame, columns, headings=headings, widths=widths, height=12)
         for column in columns:
-            self.total_tree.heading(column, text=headings[column])
-            self.total_tree.column(column, width=widths[column], anchor=tk.W if column == "code" else tk.E)
-        self.total_tree.pack(fill=tk.BOTH, expand=True)
+            self.total_tree.column(column, anchor=tk.W if column == "code" else tk.E)
+        self.total_tree.container.pack(fill=tk.BOTH, expand=True)
         for code in self._sorted_codes():
             values = [code, self.table.unit_counts[code], self._percent(self.table.unit_counts[code])]
             if self.is_list:
@@ -7667,27 +8151,23 @@ class CodeFrequencyWindow(tk.Toplevel):
         if self.is_list:
             total_values.append("")
         self.total_tree.insert("", tk.END, values=total_values)
+        qtheme.restripe(self.total_tree)
 
         doc_columns = ["document"] + self.code_names
-        self.doc_tree = ttk.Treeview(docs_frame, columns=doc_columns, show="headings")
-        self.doc_tree.heading("document", text="Document")
-        self.doc_tree.column("document", width=280, anchor=tk.W)
+        doc_headings = {"document": "Document"}
+        doc_headings.update({code: code for code in self.code_names})
+        doc_widths = {"document": 280}
+        doc_widths.update({code: 110 for code in self.code_names})
+        self.doc_tree = qtheme.table(docs_frame, doc_columns, headings=doc_headings, widths=doc_widths, height=12)
+        self.doc_tree.column("document", anchor=tk.W)
         for code in self.code_names:
-            self.doc_tree.heading(code, text=code)
-            self.doc_tree.column(code, width=110, anchor=tk.E)
-
-        y_scroll = ttk.Scrollbar(docs_frame, orient=tk.VERTICAL, command=self.doc_tree.yview)
-        x_scroll = ttk.Scrollbar(docs_frame, orient=tk.HORIZONTAL, command=self.doc_tree.xview)
-        self.doc_tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
-        self.doc_tree.grid(row=0, column=0, sticky="nsew")
-        y_scroll.grid(row=0, column=1, sticky="ns")
-        x_scroll.grid(row=1, column=0, sticky="ew")
-        docs_frame.rowconfigure(0, weight=1)
-        docs_frame.columnconfigure(0, weight=1)
+            self.doc_tree.column(code, anchor=tk.E)
+        self.doc_tree.container.pack(fill=tk.BOTH, expand=True)
 
         for document in sorted(self.table.document_units):
             counts = self._document_counts(document)
             self.doc_tree.insert("", tk.END, values=[document] + [counts[code] for code in self.code_names])
+        qtheme.restripe(self.doc_tree)
 
     def _document_counts(self, document):
         source = self.table.document_hits if self.is_list else self.table.document_units
@@ -8008,8 +8488,8 @@ class CooccurrenceWindow(tk.Toplevel):
         small_nodes=False,
     ):
         super().__init__(parent)
-        self.title(f"{metadata['metric']} Co-occurrence - {title}")
-        self.geometry("1200x760")
+        self.title(f"{metadata['metric']} co-occurrence - {title}")
+        qtheme.dialog_size(self, 1240, 860, 800, 480)
         self.pages = pages
         self.edges = edges
         self.node_weights = node_weights
@@ -8029,8 +8509,22 @@ class CooccurrenceWindow(tk.Toplevel):
         self._draw_dirty = False
         self._build_ui(title)
 
+    def close_window(self):
+        """Esc, Close and the window's close button. Subclasses override this for their own cleanup."""
+        self.destroy()
+
     def _build_ui(self, title):
-        toolbar = ttk.Frame(self, padding=8)
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.close_window).pack(side=tk.RIGHT)
+        export_button = qtheme.menubutton_with_commands(
+            footer, "Export…",
+            [("CSV…", self.export_csv), ("HTML…", self.export_html),
+             ("Pajek…", self.export_pajek), ("GraphML…", self.export_graphml)],
+        )
+        export_button.pack(side=tk.RIGHT, padx=(0, qtheme.SP_SM))
+        qtheme.bind_keys(self, self.close_window)
+
+        toolbar = ttk.Frame(self, padding=qtheme.SP_SM)
         toolbar.pack(fill=tk.X)
         ttk.Label(
             toolbar,
@@ -8039,20 +8533,17 @@ class CooccurrenceWindow(tk.Toplevel):
                 f"{self.metadata['unit']} units: {self.metadata['unit_count']}; "
                 f"{self.metadata.get('candidate_count', len(self.node_weights))} terms"
             ),
+            style="Heading.TLabel",
         ).pack(side=tk.LEFT)
         ttk.Checkbutton(
             toolbar,
             text="Minimum spanning tree only",
             variable=self.mst_only_var,
             command=self.refresh_edge_view,
-        ).pack(side=tk.LEFT, padx=(12, 0))
-        ttk.Button(toolbar, text="Export GraphML", command=self.export_graphml).pack(side=tk.RIGHT)
-        ttk.Button(toolbar, text="Export Pajek", command=self.export_pajek).pack(side=tk.RIGHT, padx=(0, 6))
-        ttk.Button(toolbar, text="Export HTML", command=self.export_html).pack(side=tk.RIGHT, padx=(0, 6))
-        ttk.Button(toolbar, text="Export CSV", command=self.export_csv).pack(side=tk.RIGHT, padx=(0, 6))
+        ).pack(side=tk.RIGHT)
 
         main = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
-        main.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        main.pack(fill=tk.BOTH, expand=True, padx=qtheme.SP_SM, pady=(0, qtheme.SP_SM))
 
         canvas_frame = ttk.Frame(main)
         main.add(canvas_frame, weight=3)
@@ -8859,8 +9350,7 @@ class KHNetworkSettingsWindow(tk.Toplevel):
         super().__init__(parent)
         self.parent = parent
         self.title("Co-occurrence Network (KH Coder compatible)")
-        self.geometry("1000x680")
-        self.minsize(900, 600)
+        qtheme.dialog_size(self, 1000, 760, 900, 560)
         self.settings = dict(KH_NETWORK_DEFAULTS)
         self.settings.update(getattr(parent, "kh_network_settings", {}) or {})
         self.check_queue = queue.Queue()
@@ -8875,6 +9365,7 @@ class KHNetworkSettingsWindow(tk.Toplevel):
         self._build_ui()
         self._fill_defaults()
         self._poll_after_id = self.after(100, self._poll_check)
+        qtheme.bind_keys(self, self._discard, primary=self.ok)
 
     def _discard(self):
         """Close on the main thread and free the Tk variables now (see _discard_kh_window)."""
@@ -8882,7 +9373,17 @@ class KHNetworkSettingsWindow(tk.Toplevel):
 
     # ------------------------------------------------------------- layout
     def _build_ui(self):
-        body = ttk.Frame(self, padding=8)
+        footer = qtheme.button_bar(self, pad=(8, 4, 8, 8))
+        ttk.Button(footer, text="QWIK's own network…", command=self.open_qwik_network).pack(side=tk.LEFT)
+        self.ok_button = ttk.Button(footer, text="OK", style="Primary.TButton", command=self.ok)
+        self.ok_button.pack(side=tk.RIGHT)
+        ttk.Button(footer, text="Cancel", command=self._discard).pack(side=tk.RIGHT, padx=(0, qtheme.SP_SM))
+        self.calc_var = tk.StringVar(value="")
+        ttk.Label(footer, textvariable=self.calc_var).pack(side=tk.RIGHT, padx=(0, qtheme.SP_MD))
+
+        scroll = qtheme.ScrollableFrame(self)
+        scroll.pack(fill=tk.BOTH, expand=True)
+        body = ttk.Frame(scroll.inner, padding=8)
         body.pack(fill=tk.BOTH, expand=True)
         body.columnconfigure(0, weight=1)
         body.columnconfigure(1, weight=1)
@@ -8979,15 +9480,6 @@ class KHNetworkSettingsWindow(tk.Toplevel):
         ).grid(row=10, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         self._build_options(right)
-
-        footer = ttk.Frame(self, padding=(8, 0, 8, 8))
-        footer.pack(fill=tk.X)
-        ttk.Button(footer, text="QWIK's own network…", command=self.open_qwik_network).pack(side=tk.LEFT)
-        ttk.Button(footer, text="Cancel", command=self._discard).pack(side=tk.RIGHT)
-        self.ok_button = ttk.Button(footer, text="OK", command=self.ok)
-        self.ok_button.pack(side=tk.RIGHT, padx=(0, 6))
-        self.calc_var = tk.StringVar(value="")
-        ttk.Label(footer, textvariable=self.calc_var).pack(side=tk.RIGHT, padx=(0, 6))
 
     def _build_options(self, right):
         self.opt = {}
@@ -9485,10 +9977,12 @@ class KHNetworkWindow(CooccurrenceWindow):
         self._drop_base_mst_checkbox()
         self._build_kh_controls()
         self.canvas.bind("<Button-1>", self._on_canvas_click)
-        self.protocol("WM_DELETE_WINDOW", self._discard)
         if result.get("note"):
             self.status_note = result["note"]
             LOGGER.warning("KH network: %s", result["note"])
+
+    def close_window(self):
+        self._discard()
 
     # ------------------------------------------------------------- toolbar
     def _drop_base_mst_checkbox(self):
@@ -9498,12 +9992,14 @@ class KHNetworkWindow(CooccurrenceWindow):
                     child.destroy()
 
     def _build_kh_controls(self):
-        bar = ttk.Frame(self, padding=(8, 0, 8, 4))
         main = [child for child in self.winfo_children() if isinstance(child, ttk.PanedWindow)][0]
-        bar.pack(fill=tk.X, before=main)
-        self.kh_info_label = ttk.Label(bar, text=self._info_line())
+        info_bar = ttk.Frame(self, padding=(qtheme.SP_SM, 0, qtheme.SP_SM, 0))
+        info_bar.pack(fill=tk.X, before=main)
+        self.kh_info_label = ttk.Label(info_bar, text=self._info_line(), style="Muted.TLabel")
         self.kh_info_label.pack(side=tk.LEFT)
-        ttk.Label(bar, text="Colour:").pack(side=tk.LEFT, padx=(12, 4))
+        bar = ttk.Frame(self, padding=(qtheme.SP_SM, 0, qtheme.SP_SM, qtheme.SP_XS))
+        bar.pack(fill=tk.X, before=main)
+        ttk.Label(bar, text="Colour:").pack(side=tk.LEFT, padx=(0, qtheme.SP_XS))
         values = list(KH_COMMUNITY_CODES) + list(KH_CENTRALITY_CODES) + ["None"]
         if self.kh_settings.get("correlation", "None") != "None":
             values.insert(0, "Correlation")
@@ -9513,10 +10009,13 @@ class KHNetworkWindow(CooccurrenceWindow):
         box = ttk.Combobox(bar, textvariable=self.kh_color, values=values, state="readonly", width=24)
         box.pack(side=tk.LEFT)
         box.bind("<<ComboboxSelected>>", lambda _e: self.draw_network())
-        for text, var in (("Show coef.", self.kh_show_coef), ("Darker lines", self.kh_darker),
+        checks = ttk.Frame(self, padding=(qtheme.SP_SM, 0, qtheme.SP_SM, qtheme.SP_XS))
+        checks.pack(fill=tk.X, before=main)
+        for index, (text, var) in enumerate((("Show coef.", self.kh_show_coef), ("Darker lines", self.kh_darker),
                           ("Bubble plot", self.kh_bubble), ("Smaller nodes", self.kh_smaller),
-                          ("Grayscale", self.kh_gray), ("MST", self.kh_mst), ("Avoid overlap", self.kh_avoid)):
-            ttk.Checkbutton(bar, text=text, variable=var, command=self._on_option_changed).pack(side=tk.LEFT, padx=4)
+                          ("Grayscale", self.kh_gray), ("MST", self.kh_mst), ("Avoid overlap", self.kh_avoid))):
+            ttk.Checkbutton(checks, text=text, variable=var, command=self._on_option_changed).grid(
+                row=index // 4, column=index % 4, sticky=tk.W, padx=(0, qtheme.SP_MD), pady=qtheme.SP_XS)
 
     def _info_line(self):
         net = self.kh["net"]
@@ -10040,7 +10539,10 @@ class NodeExamplesWindow(tk.Toplevel):
     def __init__(self, parent, term, examples):
         super().__init__(parent)
         self.title(f"Node examples - {term}")
-        self.geometry("1000x520")
+        qtheme.dialog_size(self, 1000, 760, 700, 320)
+        qtheme.bind_keys(self, self.destroy)
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
         toolbar = ttk.Frame(self, padding=8)
         toolbar.pack(fill=tk.X)
         ttk.Label(toolbar, text=f"Examples for {term}").pack(side=tk.LEFT)
@@ -10066,12 +10568,15 @@ class EdgeExamplesWindow(tk.Toplevel):
     def __init__(self, parent, edge, examples):
         super().__init__(parent)
         self.title(f"Edge examples - {edge.left} / {edge.right}")
-        self.geometry("1000x520")
+        qtheme.dialog_size(self, 1000, 760, 700, 320)
         self.edge = edge
         self.examples = examples
         self._build_ui()
+        qtheme.bind_keys(self, self.destroy)
 
     def _build_ui(self):
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
         toolbar = ttk.Frame(self, padding=8)
         toolbar.pack(fill=tk.X)
         ttk.Label(
@@ -10110,11 +10615,14 @@ class TextSourceViewer(tk.Toplevel):
     def __init__(self, parent, row):
         super().__init__(parent)
         self.title(f"{row.get('title', Path(row['path']).name)} - text")
-        self.geometry("1000x620")
+        qtheme.dialog_size(self, 1000, 760, 700, 400)
         self.row = row
         self._build_ui()
+        qtheme.bind_keys(self, self.destroy)
 
     def _build_ui(self):
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
         toolbar = ttk.Frame(self, padding=8)
         toolbar.pack(fill=tk.X)
         ttk.Label(
@@ -10155,12 +10663,15 @@ class PDFPageViewer(tk.Toplevel):
         self.translation_queue = queue.Queue()
 
         self.title(f"{pdf_path.name} - page {page_number} - {keyword}")
-        self.geometry("1400x850")
+        qtheme.dialog_size(self, 1400, 860, 900, 480)
         self._build_ui()
         self.render_page()
         self.after(100, self.process_translation_queue)
+        qtheme.bind_keys(self, self.destroy)
 
     def _build_ui(self):
+        footer = qtheme.button_bar(self)
+        ttk.Button(footer, text="Close", command=self.destroy).pack(side=tk.RIGHT)
         toolbar = ttk.Frame(self, padding=8)
         toolbar.pack(fill=tk.X)
 
@@ -10193,15 +10704,15 @@ class PDFPageViewer(tk.Toplevel):
         text_toolbar = ttk.Frame(text_frame)
         text_toolbar.pack(fill=tk.X, padx=8, pady=(0, 4))
         ttk.Label(text_toolbar, text="Selectable page text").pack(side=tk.LEFT)
-        ttk.Button(text_toolbar, text="Translate Selection", command=self.translate_selection).pack(side=tk.RIGHT)
-        self.text = tk.Text(text_frame, wrap=tk.WORD, undo=False)
+        ttk.Button(text_toolbar, text="Translate selection", command=self.translate_selection).pack(side=tk.RIGHT)
+        self.text = tk.Text(text_frame, height=12, width=40, wrap=tk.WORD, undo=False)
         text_scroll = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self.text.yview)
         self.text.configure(yscrollcommand=text_scroll.set)
         self.text.pack(fill=tk.BOTH, expand=True, padx=(8, 0), pady=(0, 4))
         text_scroll.place(in_=self.text, relx=1.0, rely=0, relheight=1.0, anchor=tk.NE)
 
         ttk.Label(text_frame, text="Translation").pack(anchor=tk.W, padx=8)
-        self.translation_text = tk.Text(text_frame, wrap=tk.WORD, height=9)
+        self.translation_text = tk.Text(text_frame, wrap=tk.WORD, height=5, width=40)
         translation_scroll = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self.translation_text.yview)
         self.translation_text.configure(yscrollcommand=translation_scroll.set)
         self.translation_text.pack(fill=tk.BOTH, expand=False, padx=(8, 0), pady=(0, 8))
@@ -10247,7 +10758,7 @@ class PDFPageViewer(tk.Toplevel):
             return
 
         encoded = base64.b64encode(image_bytes).decode("ascii")
-        self.photo = tk.PhotoImage(data=encoded)
+        self.photo = tk.PhotoImage(master=self, data=encoded)
         self.canvas.delete("all")
         self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo)
         self.canvas.configure(scrollregion=(0, 0, self.photo.width(), self.photo.height()))

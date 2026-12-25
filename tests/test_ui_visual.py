@@ -242,7 +242,10 @@ def test_kh_settings_fits_at_1000_px(monkeypatch, tmp_path):
 
     for name in ("showinfo", "showwarning", "showerror"):
         monkeypatch.setattr(mb, name, lambda *a, **k: None)
-    root = g.KWICApp()
+    try:
+        root = g.KWICApp()
+    except tk.TclError:  # pragma: no cover - no display
+        pytest.skip("Tk cannot start here")
     try:
         root.geometry("+3000+3000")
         root.update()

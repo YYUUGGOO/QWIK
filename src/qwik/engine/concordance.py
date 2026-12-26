@@ -47,9 +47,23 @@ def _kwic_side_tokens(row, side):
     return re.findall(r"\w+", text)
 
 
+# The window's Sort choices (settings_windows.py and the API/CLI/MCP share this list).
+KWIC_SORT_KEYS = (
+    "document order", "title", "author", "keyword",
+    "L1", "L2", "L3", "L4", "L5", "R1", "R2", "R3", "R4", "R5",
+)
+
+
+def valid_sort_key(sort_key):
+    """The sort key if the window knows it; any other value (e.g. from an old or edited project) is document order."""
+    return sort_key if sort_key in KWIC_SORT_KEYS else "document order"
+
+
 def sort_kwic_rows(rows, sort_key):
-    if not sort_key or sort_key == "document order":
+    if sort_key in (None, "", "document order"):
         return rows
+    if sort_key not in KWIC_SORT_KEYS:
+        raise ValueError(f"unknown sort key {sort_key!r}; valid: {', '.join(KWIC_SORT_KEYS)}")
 
     def token_at(row, side, offset):
         tokens = _kwic_side_tokens(row, side)
@@ -71,7 +85,7 @@ def sort_kwic_rows(rows, sort_key):
 
 def sorted_page_search(kwargs, search):
     """Run ``search(offset, limit)``; when a sort is chosen, sort all hits before paging."""
-    sort_key = kwargs.get("kwic_sort") or "document order"
+    sort_key = valid_sort_key(kwargs.get("kwic_sort"))
     if sort_key == "document order":
         return search(kwargs["offset"], kwargs["limit"])
     rows, _has_more = search(0, None)
@@ -142,7 +156,7 @@ def token_kwic(
             if not matched:
                 continue
             rows.append(kwic_row_for_token(page, records, index, value, context_tokens))
-    rows = sort_kwic_rows(rows, sort_key)
+    rows = sort_kwic_rows(rows, valid_sort_key(sort_key))
     sliced = rows[offset : None if max_rows is None else offset + max_rows]
     return sliced, max_rows is not None and offset + max_rows < len(rows)
 

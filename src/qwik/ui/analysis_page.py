@@ -10,6 +10,7 @@ import numpy as np
 from qwik import theme as qtheme
 from qwik import khnet as qkhnet
 from qwik import khwords as qkhwords
+from qwik.engine import api as qapi
 
 from qwik.engine.codes import _rules_japanese
 from qwik.engine.concordance import term_collocates
@@ -207,13 +208,8 @@ class AnalysisPageMixin:
         return []
 
     def kh_apply_unknown(self, units):
-        """KH Coder's MeCab unknown-word type (未知語) for Japanese IPADIC records; network only."""
-        if not _rules_japanese() or _tokens.TOKENIZER_ENGINE != "fugashi":
-            return units
-        tagger = get_fugashi_tagger()
-        if tagger is None:
-            raise RuntimeError("Fugashi/IPADIC is unavailable. Install it with: uv sync")
-        return qkhwords.apply_unknown_words(units, qkhwords.make_unknown_checker(tagger))
+        """KH Coder's MeCab unknown-word type (未知語); the pass itself is engine/api.kh_apply_unknown."""
+        return qapi.kh_apply_unknown(units)
 
     def start_kh_network(self, settings):
         if self.analysis_running:
@@ -240,75 +236,24 @@ class AnalysisPageMixin:
         ).start()
 
     def _kh_network_worker(self, pages, title, settings):
+        """The network is engine/api.build_kh_network; this thread only passes its questions to the window."""
         started = time.perf_counter()
+
+        def confirm(count):
+            token = threading.Event()
+            self.kh_confirm = {"event": token, "answer": False}
+            self.events.put(("kh_network_confirm", count, self.kh_confirm))
+            token.wait()
+            return bool(self.kh_confirm.get("answer"))
+
         try:
-            file_mode = settings.get("split_source") == "kh"
-            if not file_mode:
-                require_tokenizer()
-            # KH Coder's splitting: no tagger, no join rules, no unknown-word pass (the file has them)
-            units, corpus = kh_word_source(
-                file_mode, settings["unit"], self.exclude_words, pages=pages, join_rules=self.join_rules,
-                apply_unknown=None if file_mode else self.kh_apply_unknown,
-                path=settings.get("morph_path"), signature=settings.get("morph_signature"),
+            result = qapi.build_kh_network(
+                settings, pages=pages, exclude_words=self.exclude_words, join_rules=self.join_rules,
+                path=settings.get("morph_path"), confirm=confirm, apply_unknown=self.kh_apply_unknown,
             )
-            variable_mode = settings["edge_type"] != "words - words"
-            if variable_mode:
-                units = qkhwords.drop_missing_units(units, settings["variable"])
-            table = qkhwords.build_word_table(
-                units, settings["pos_names"], settings["min_tf"], settings["max_tf"],
-                settings["min_df"], settings["max_df"], japanese=_rules_japanese(), corpus_tf=corpus,
-            )
-            if len(table.names) < 3:
-                raise ValueError("Please select at least 3 words.")
-            if len(table.names) > 300:
-                token = threading.Event()
-                self.kh_confirm = {"event": token, "answer": False}
-                self.events.put(("kh_network_confirm", len(table.names), self.kh_confirm))
-                token.wait()
-                if not self.kh_confirm.get("answer"):
-                    self.events.put(("kh_network_done", title, None, None, settings, "cancelled"))
-                    return
-            matrix = table.matrix.astype(float)
-            names = list(table.names)
-            n_variables = 0
-            if variable_mode:
-                rows = qkhwords.variable_rows(units, settings["variable"])
-                matrix = np.vstack([matrix, rows.matrix.astype(float)])
-                names += rows.names
-                n_variables = len(rows.names)
-            net = qkhnet.build_network(
-                matrix,
-                names,
-                doc_lengths=table.doc_lengths,
-                method=KH_METHOD_CODES[settings["method"]],
-                edges=settings["edges"],
-                threshold=settings["threshold"] if settings["filter"] == "Coef" else None,
-                mst_only=settings["mst_only"],
-                n_variables=n_variables,
-                standardize=settings["standardize"],
-            )
-            note = ""
-            layout_fn = getattr(qkhnet, "layout", None)
-            if layout_fn is None:
-                note = "Layout is not available in khnet yet: showing a circle layout."
-                count = len(net.nodes)
-                angles = [2 * math.pi * index / max(1, count) for index in range(count)]
-                layout = np.array([[math.cos(a), math.sin(a)] for a in angles]) if count else np.zeros((0, 2))
-            else:
-                layout = np.asarray(layout_fn(net), dtype=float)
-            result = {
-                "net": net,
-                "names": names,
-                "matrix": matrix,
-                "layout": layout,
-                "units": units,
-                "variables": variable_mode,
-                "settings": settings,
-                "note": note,
-            }
-            LOGGER.info("KH network built nodes=%d edges=%d elapsed=%.3fs",
-                        len(net.nodes), len(net.edges), time.perf_counter() - started)
             self.events.put(("kh_network_done", title, pages, result, settings, None))
+        except qapi.NetworkCancelled:
+            self.events.put(("kh_network_done", title, None, None, settings, "cancelled"))
         except qkhnet.NoEdgesError:
             self.events.put(("kh_network_done", title, None, None, settings, "No edges to draw!"))
         except Exception as exc:

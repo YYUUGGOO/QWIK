@@ -41,3 +41,5 @@ where = ["src"]
 
 [project.scripts]
 qwik = "kwic_pdf_gui:main"
+qwik-cli = "qwik.cli:main"
+qwik-mcp = "qwik.mcp_server:main"

@@ -10,6 +10,7 @@ from tkinter import filedialog, messagebox, ttk
 from qwik import coding as qcoding
 from qwik import theme as qtheme
 
+from qwik.engine import api as qapi
 from qwik.engine.codes import _rules_japanese, coding_units, search_code_kwic, search_rule_kwic
 from qwik.engine.concordance import search_kwic, sentence_kwic, sorted_page_search, token_kwic
 from qwik.engine.records import ANALYSIS_UNIT_TYPES, LOGGER
@@ -180,120 +181,12 @@ class ConcordancePageMixin:
             self.events.put(("search_done", [], "", mode, kwargs.get("offset", 0), kwargs.get("limit", 0), False, exc))
 
     def perform_search(self, mode, kwargs):
-        context_chars = kwargs["context_chars"]
-        search_pages = units_for_analysis(self.pages, kwargs.get("analysis_unit", "Page"))
-        if kwargs.get("context_mode") == "Paragraph":
-            search_pages = units_for_analysis(search_pages, "Paragraph")
-        elif kwargs.get("context_mode") == "Selected unit":
-            context_chars = 100000
-        if mode == "kwic":
-            token_target = {
-                "surface": "surface",
-                "lemma": "lemma",
-                "normalized": "normalized",
-                "POS": "pos",
-                "conjugation type": "conj_type",
-                "conjugation form": "conj_form",
-            }.get(kwargs["kwic_target"], "normalized")
-            token_mode = {
-                "literal": "Partial match",
-                "regex": "Regex",
-                "complete match": "Complete match",
-                "partial match": "Partial match",
-                "forward match": "Forward match",
-                "backward match": "Backward match",
-            }.get(kwargs["kwic_match_mode"], "Complete match")
-            if kwargs["kwic_target"] != "raw text" or kwargs["context_mode"] == "Tokens" or kwargs["kwic_mode"] == "Lemma":
-                rows, has_more = token_kwic(
-                    search_pages,
-                    kwargs["term"],
-                    context_tokens=context_chars,
-                    offset=kwargs["offset"],
-                    limit=kwargs["limit"],
-                    variant_dictionary=kwargs["variant_dictionary"],
-                    target=token_target,
-                    mode=token_mode if kwargs["kwic_match_mode"] != "literal" else "Complete match",
-                    pos_filter=kwargs["kwic_pos_filter"],
-                    sort_key=kwargs["kwic_sort"],
-                    exclude_references=kwargs["exclude_references"],
-                )
-            elif kwargs["context_mode"] == "Sentence":
-                rows, has_more = sorted_page_search(
-                    kwargs,
-                    lambda offset, limit: sentence_kwic(
-                        search_pages,
-                        kwargs["term"],
-                        regex=kwargs["kwic_mode"] == "Regex",
-                        normalized=kwargs["kwic_mode"] == "Normalized",
-                        offset=offset,
-                        limit=limit,
-                        variant_dictionary=kwargs["variant_dictionary"],
-                        exclude_references=kwargs["exclude_references"],
-                    ),
-                )
-            else:
-                rows, has_more = sorted_page_search(
-                    kwargs,
-                    lambda offset, limit: search_kwic(
-                        search_pages,
-                        kwargs["term"],
-                        context_chars,
-                        kwargs["exclude_references"],
-                        offset=offset,
-                        limit=limit,
-                        regex=kwargs["kwic_mode"] == "Regex",
-                        normalized=kwargs["kwic_mode"] == "Normalized",
-                        variant_dictionary=kwargs["variant_dictionary"],
-                        match_mode=kwargs["kwic_match_mode"],
-                    ),
-                )
-            return rows, has_more, repr(kwargs["term"])
-        code_name = kwargs["code_name"]
-        # Snapshot taken on the main thread by search_kwargs; direct callers fall back to the current state.
-        codes = kwargs.get("codes", self.codes)
-        codebook_format = kwargs.get("codebook_format", self.codebook_format)
-        if codebook_format == qcoding.RULES_FORMAT:
-            rule_units = units_for_analysis(self.pages, kwargs.get("analysis_unit", "Page"))
-            compiled = qcoding.compile_codebook(codes, japanese=kwargs.get("japanese", False))
-            rows, has_more = sorted_page_search(
-                kwargs,
-                lambda offset, limit: search_rule_kwic(
-                    rule_units,
-                    compiled,
-                    code_name,
-                    context_chars,
-                    kwargs["exclude_references"],
-                    kwargs.get("join_rules", []),
-                    offset=offset,
-                    limit=limit,
-                    paragraph_context=kwargs.get("context_mode") == "Paragraph",
-                    exclude_words=kwargs.get("exclude_words"),
-                ),
-            )
-            label = f"code {code_name!r}"
-            note_units = coding_units(
-                rule_units,
-                kwargs["exclude_references"],
-                kwargs.get("join_rules", []),
-                exclude_words=kwargs.get("exclude_words"),
-            )
-            note = qcoding.unusable_word_message(
-                qcoding.unusable_rule_words(compiled, note_units, code_names=[code_name])
-            )
-            return rows, has_more, f"{label}. {note}" if note else label
-        rows, has_more = sorted_page_search(
-            kwargs,
-            lambda offset, limit: search_code_kwic(
-                search_pages,
-                code_name,
-                codes[code_name],
-                context_chars,
-                kwargs["exclude_references"],
-                offset=offset,
-                limit=limit,
-            ),
+        """The search itself is engine/api.run_kwic (shared with the command line and the MCP server)."""
+        return qapi.run_kwic(
+            self.pages, mode, kwargs,
+            codes=kwargs["codes"] if "codes" in kwargs else getattr(self, "codes", None),
+            codebook_format=kwargs.get("codebook_format", getattr(self, "codebook_format", None)),
         )
-        return rows, has_more, f"code {code_name!r}"
 
     def _render_results(self):
         self._clear_results()

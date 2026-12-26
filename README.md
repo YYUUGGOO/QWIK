@@ -305,6 +305,103 @@ Limits:
   document, and text under H1 is only kept when the TXT heading settings include
   H1 in the body tags.
 
+## Without the window: Python API, command line and MCP server
+
+The same analysis runs without the desktop window, through three front ends that share one implementation
+(`src/qwik/engine/`): a Python API (`qwik.engine.api.Corpus`), a command line (`qwik-cli`, also
+`python -m qwik.cli`) and an MCP server (`qwik-mcp`, also `python -m qwik.mcp_server`). None of them imports Tk.
+
+What it does: opens source files (PDF, XML-like TXT), a QWIK project (read only: the file is never written) or
+a KH Coder word-splitting file (`khcN_ch.txt`); searches concordances; counts words, code frequency and
+collocates; builds KH Coder-compatible co-occurrence networks and writes them as PNG, PDF or SVG.
+
+```python
+from qwik.engine.api import Corpus
+
+corpus = Corpus.open_project("study.kwicdb")          # read only
+corpus.describe()
+corpus.concordance("海", mode="literal", context=40, limit=20)
+# mode: literal | regex | normalized | lemma (the window's Search mode); target and match default to the
+# window's defaults ("raw text", "literal"). sort: "document order", "title", "author", "keyword", "L1".."L5",
+# "R1".."R5"; every hit is sorted before the page is taken. KH Coder corpora: literal or regex, characters, and
+# sort without title or author.
+corpus.word_frequency(top=30, pos=["Noun"])
+corpus.kh_network(unit="H3", min_tf=251, method="Jaccard", edges=60, mst_only=True, plot_size=800)
+corpus.save_kh_network("/absolute/path/network.png", unit="H3", min_tf=251, width=800)
+```
+
+### Command line
+
+```sh
+qwik-cli describe --project study.kwicdb
+qwik-cli concordance 海 --files a.pdf b.txt --context 40 --limit 20 --json
+qwik-cli words --kh-file khcN_ch.txt --unit H3 --exclude 説明 --top 30
+qwik-cli collocates 海 --project study.kwicdb --window 5 --limit 20
+qwik-cli codes --project study.kwicdb --codes codebook.txt
+qwik-cli network --kh-file khcN_ch.txt --unit H3 --min-tf 251 --mst-only --plot-size 800 --out net.png
+```
+
+Choose one corpus with `--project`, `--files` or `--kh-file`. `--json` prints JSON; `--out FILE` writes csv or
+json by extension (the network also writes png, pdf, svg). An existing file is never overwritten without
+`--force`. Errors print one line on stderr and exit with status 1.
+
+### MCP server
+
+`qwik-mcp` speaks the Model Context Protocol over stdio (JSON-RPC, one message per line), with no extra
+library. It starts only with at least one folder it may use:
+
+```sh
+python -m qwik.mcp_server --root /path/to/corpus            # read only, below /path/to/corpus
+python -m qwik.mcp_server --root /path/to/corpus --counts-only
+python -m qwik.mcp_server --root /path/to/corpus --allow-write   # may also save results there
+```
+
+- `--root DIR` (repeatable, required): files are read and written only below these folders. Paths are
+  resolved, symlinks too; `..`, relative paths and symlinks leading out are refused.
+- `--counts-only`: no text passages leave the server. The concordance tools are not offered, so passages
+  are never sent to the model. This hides passages only: word lists, collocates, code counts and networks are
+  still sent, and they reveal parts of the text too (a rare word can be nearly a passage fragment).
+- `--allow-write`: offers `export_result`, the only tool that writes files. It never overwrites unless told to.
+
+The concordance sort keys are the window's Sort choices: `document order`, `title`, `author`, `keyword`, `L1`..`L5`,
+`R1`..`R5`. Any other sort is refused.
+
+Arguments are checked against each tool's schema: an unknown name, a wrong type, a value outside the choices or
+range, or a missing required argument gives an error result that names the argument and the valid ones.
+
+`word_frequency` and `collocates` count the window's default parts of speech (content words; for KH Coder files,
+KH Coder's defaults) unless `pos` is given; `pos: "all"` counts every part of speech. The result says which
+filter was used (`pos_source`). A codebook (`codebook_format` omitted) is read in the format the window detects:
+list or KH Coder rules; the result says which format was used (`codebook_format`).
+
+Tools: `open_corpus` (returns a `corpus_id`), `describe_corpus`, `close_corpus`, `search_concordance`,
+`code_concordance`, `word_frequency`, `collocates`, `code_frequency`, `kh_cooccurrence_network` (`image: true`
+adds a PNG), and with `--allow-write` `export_result`. Each tool's parameters are in its `inputSchema`.
+Results are short text plus `structuredContent`; rows are capped at 500 and text at 12,000 characters, and a
+cut result says what was cut and how to get the next part (`offset`).
+
+Add it to Claude Code (replace the placeholders with your Python and folder):
+
+```sh
+claude mcp add qwik -- /path/to/python -m qwik.mcp_server --root /path/to/corpus
+```
+
+Or add it to the Claude desktop app's configuration file (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "qwik": {
+      "command": "/path/to/python",
+      "args": ["-m", "qwik.mcp_server", "--root", "/path/to/corpus"]
+    }
+  }
+}
+```
+
+Privacy: passages the tools return (concordance lines) are text from your sources and are sent to Anthropic
+when Claude reads them. Use `--counts-only` to keep passages on your machine. It hides passages only: word lists, counts and networks still reveal parts of the text (a rare word or a small network can be nearly a passage fragment).
+
 ## Windows and dialogs
 
 - **Esc** closes every window and dialog. Settings dialogs run their main action on **Return** (for example "Show frequency" or "Create network"); Return does nothing inside a multi-line text box.

@@ -10,6 +10,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from qwik import theme as qtheme
 
+from qwik.engine.concordance import KWIC_SORT_KEYS
 from qwik.engine.records import ANALYSIS_UNIT_TYPES, COOCCURRENCE_METRICS, DEFAULT_COOCCURRENCE_POS, DEFAULT_TERM_FREQUENCY_POS, DEFAULT_TXT_PARSE_SETTINGS, LOGGER, NETWORK_COLOR_MODES
 from qwik.engine.sources import decode_text_file, normalize_txt_parse_settings, txt_corpus_samples
 from qwik.engine.tokens import download_stanford_bundle, POS_CATEGORIES, STANFORD_LANGUAGE_OPTIONS, stanford_model_status
@@ -223,7 +224,7 @@ class KWICSettingsWindow(tk.Toplevel):
             ("Search mode", "mode", self.parent.kwic_match_mode_var, ["literal", "regex", "complete match", "partial match", "forward match", "backward match"], "How the term must match."),
             ("Context kind", "context", self.parent.context_mode_var, ["Characters", "Tokens", "Sentence", "Paragraph", "Selected unit"], "How much text is shown around a hit."),
             ("Unit", "unit", self.parent.analysis_unit_var, ANALYSIS_UNIT_TYPES, "The piece of text searched as one item."),
-            ("Sort", "sort", self.parent.kwic_sort_var, ["document order", "title", "author", "keyword", "L1", "L2", "L3", "L4", "L5", "R1", "R2", "R3", "R4", "R5"], "The order of the hits."),
+            ("Sort", "sort", self.parent.kwic_sort_var, list(KWIC_SORT_KEYS), "The order of the hits."),
         ]
         self.vars = {}
         for row, (label, key, parent_var, values, hint) in enumerate(fields):

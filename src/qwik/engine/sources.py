@@ -4,7 +4,10 @@ import hashlib
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
-import fitz  # PyMuPDF
+try:  # PyMuPDF >= 1.24 ships as pymupdf; the fitz name is deprecated
+    import pymupdf as fitz
+except ImportError:  # pragma: no cover
+    import fitz  # PyMuPDF
 
 from qwik.engine.concordance import result_document_author, result_document_title
 from qwik.engine.records import compact_text, DEFAULT_TXT_PARSE_SETTINGS, normalize_text, SENTENCE_PATTERN, TextUnit

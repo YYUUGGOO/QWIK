@@ -9,6 +9,7 @@ from qwik import coding as qcoding
 from qwik import theme as qtheme
 
 from qwik.engine.codes import has_saved_rule_notation
+from qwik.engine.concordance import valid_sort_key
 from qwik.engine.project import load_project_db, save_project_db
 from qwik.engine.records import DEFAULT_COOCCURRENCE_POS, DEFAULT_COOCCURRENCE_UNIT, DEFAULT_TERM_FREQUENCY_POS, json_dumps
 from qwik.engine.tokens import normalize_join_rules, normalize_tokenizer_engine, normalize_wordlist, POS_CATEGORIES, set_tokenizer_engine, wordlist_words
@@ -456,7 +457,7 @@ class KWICApp(SourcesPageMixin, WordsPageMixin, ConcordancePageMixin, CodesPageM
         self.analysis_unit_var.set(data.get("analysis_unit", "Page"))
         self.kwic_target_var.set(data.get("kwic_target", "raw text"))
         self.kwic_match_mode_var.set(data.get("kwic_match_mode", "literal"))
-        self.kwic_sort_var.set(data.get("kwic_sort", "document order"))
+        self.kwic_sort_var.set(valid_sort_key(data.get("kwic_sort", "document order")))
         self.kwic_pos_filter = [pos for pos in data.get("kwic_pos_filter", POS_CATEGORIES) if pos in POS_CATEGORIES] or list(POS_CATEGORIES)
         self.tokenizer_engine_var.set(normalize_tokenizer_engine(data.get("tokenizer_engine", "fugashi")))
         stored_engine = self.tokenizer_engine_var.get()

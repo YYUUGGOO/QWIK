@@ -9,6 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 from qwik import coding as qcoding
 from qwik import theme as qtheme
 
+from qwik.engine import api as qapi
 from qwik.engine.codes import _rules_japanese, code_term_hit_counter, coding_units
 from qwik.engine.records import LOGGER
 from qwik.engine.sources import _strict_shift_jis_text, decode_text_file
@@ -169,23 +170,8 @@ class CodesPageMixin:
         started = time.perf_counter()
         names = list(codes)  # codebook order
         try:
-            if codebook_format == qcoding.RULES_FORMAT:
-                require_tokenizer()
-                compiled = qcoding.compile_codebook(codes, japanese=japanese)
-                units = coding_units(scoped_pages, exclude_references, join_rules, exclude_words=exclude_words)
-                hits_for = compiled.evaluate
-            else:
-                units = coding_units(scoped_pages, exclude_references, None, tokenize=False)
-                hits_for = code_term_hit_counter(codes)
-            table = qcoding.code_unit_table(units, names, hits_for)
-            if codebook_format == qcoding.RULES_FORMAT:
-                table.note = qcoding.unusable_word_message(qcoding.unusable_rule_words(compiled, units))
-            LOGGER.info(
-                "Finished code frequency format=%s units=%d codes=%d elapsed=%.3fs",
-                codebook_format,
-                table.total_units,
-                len(names),
-                time.perf_counter() - started,
+            table, names = qapi.code_frequency_table(
+                scoped_pages, codes, codebook_format, exclude_references, join_rules, exclude_words, japanese,
             )
             self.events.put(("code_frequency_done", title, table, names, codebook_format, generation, None))
         except Exception as exc:
